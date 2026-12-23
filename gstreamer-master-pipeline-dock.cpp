@@ -94,7 +94,8 @@ bool obs_frontend_add_dock_by_id(const char *id, const char *title, void *dock) 
 enum DestinationType {
 	DEST_TYPE_RTSP = 0,
 	DEST_TYPE_WEBRTC,
-	DEST_TYPE_CUSTOM
+	DEST_TYPE_CUSTOM,
+	DEST_TYPE_TCPSERVERSINK
 };
 
 struct GstDestination {
@@ -122,6 +123,12 @@ struct GstDestination {
 	std::string custom_pipeline;
 	struct gst_hub_branch *custom_branch;
 
+	/* TCP Server (tcpserversink) specifics */
+	std::string tcp_host;
+	std::string tcp_port;
+	std::string tcp_format;       /* "gdp", "mpegts", "raw" */
+	struct gst_hub_branch *tcp_branch;
+
 	GstDestination()
 		: type(DEST_TYPE_RTSP),
 		  name("New Destination"),
@@ -139,7 +146,11 @@ struct GstDestination {
 		  webrtc_web_root(""),
 		  webrtc_branch(nullptr),
 		  custom_pipeline("autovideosink sync=false"),
-		  custom_branch(nullptr)
+		  custom_branch(nullptr),
+		  tcp_host("0.0.0.0"),
+		  tcp_port("5000"),
+		  tcp_format("gdp"),
+		  tcp_branch(nullptr)
 	{
 	}
 };
@@ -224,7 +235,8 @@ static void export_dock_status_json()
 			QJsonObject dObj;
 			dObj["name"] = QString::fromStdString(d->name);
 			dObj["type"] = (d->type == DEST_TYPE_RTSP) ? "RTSP" :
-			               (d->type == DEST_TYPE_WEBRTC) ? "WebRTC" : "Custom";
+			               (d->type == DEST_TYPE_WEBRTC) ? "WebRTC" :
+			               (d->type == DEST_TYPE_TCPSERVERSINK) ? "TCP" : "Custom";
 			dObj["enabled"] = d->enabled;
 			dObj["autostart"] = d->autostart;
 			dObj["is_active"] = d->is_active;
@@ -233,6 +245,12 @@ static void export_dock_status_json()
 			dObj["rtsp_protocols"] = QString::fromStdString(d->rtsp_protocols);
 			dObj["webrtc_port"] = QString::fromStdString(d->webrtc_port);
 			dObj["custom_pipeline"] = QString::fromStdString(d->custom_pipeline);
+			dObj["tcp_host"] = QString::fromStdString(d->tcp_host);
+			dObj["tcp_port"] = QString::fromStdString(d->tcp_port);
+			dObj["tcp_format"] = QString::fromStdString(d->tcp_format);
+			dObj["tcp_clients"] = (d->type == DEST_TYPE_TCPSERVERSINK && d->is_active && d->tcp_branch)
+				? gst_render_hub_get_branch_client_count(d->tcp_branch)
+				: 0;
 			destsArray.append(dObj);
 		}
 		hubObj["destinations"] = destsArray;
@@ -288,6 +306,9 @@ static void save_dock_config(obs_data_t *save_data)
 			obs_data_set_string(dObj, "webrtc_turn", d->webrtc_turn.c_str());
 			obs_data_set_string(dObj, "webrtc_web_root", d->webrtc_web_root.c_str());
 			obs_data_set_string(dObj, "custom_pipeline", d->custom_pipeline.c_str());
+			obs_data_set_string(dObj, "tcp_host", d->tcp_host.c_str());
+			obs_data_set_string(dObj, "tcp_port", d->tcp_port.c_str());
+			obs_data_set_string(dObj, "tcp_format", d->tcp_format.c_str());
 			obs_data_array_push_back(destsArray, dObj);
 			obs_data_release(dObj);
 		}
@@ -356,7 +377,7 @@ static void load_dock_config(obs_data_t *save_data)
 				if (dest->name.empty())
 					dest->name = "Destination";
 				const int type = (int)obs_data_get_int(dObj, "type");
-				dest->type = (type >= DEST_TYPE_RTSP && type <= DEST_TYPE_CUSTOM)
+				dest->type = (type >= DEST_TYPE_RTSP && type <= DEST_TYPE_TCPSERVERSINK)
 					? (DestinationType)type
 					: DEST_TYPE_RTSP;
 				dest->enabled = obs_data_has_user_value(dObj, "enabled")
@@ -372,6 +393,9 @@ static void load_dock_config(obs_data_t *save_data)
 				dest->webrtc_turn = read_data_string(dObj, "webrtc_turn");
 				dest->webrtc_web_root = read_data_string(dObj, "webrtc_web_root");
 				dest->custom_pipeline = read_data_string(dObj, "custom_pipeline", "autovideosink sync=false");
+				dest->tcp_host = read_data_string(dObj, "tcp_host", "0.0.0.0");
+				dest->tcp_port = read_data_string(dObj, "tcp_port", "5000");
+				dest->tcp_format = read_data_string(dObj, "tcp_format", "gdp");
 
 				hub->destinations.push_back(dest);
 				obs_data_release(dObj);
@@ -481,6 +505,11 @@ static void stop_destination(GstMasterHub *hub, GstDestination *dest)
 			dest->name.c_str());
 		gst_render_hub_stop_branch(dest->custom_branch);
 		dest->custom_branch = nullptr;
+	} else if (dest->type == DEST_TYPE_TCPSERVERSINK && dest->tcp_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Stopping TCP server branch (%s:%s)",
+			dest->tcp_host.c_str(), dest->tcp_port.c_str());
+		gst_render_hub_stop_branch(dest->tcp_branch);
+		dest->tcp_branch = nullptr;
 	}
 
 	dest->is_active = false;
@@ -660,6 +689,30 @@ static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 		blog(LOG_INFO, "[obs-gstreamer-dock] Custom pipeline branch '%s' active", dest->name.c_str());
 		export_dock_status_json();
 		return true;
+	} else if (dest->type == DEST_TYPE_TCPSERVERSINK) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Starting TCP server destination on %s:%s (format=%s, codec=%s) linked to master pipeline '%s'...",
+			dest->tcp_host.c_str(), dest->tcp_port.c_str(), dest->tcp_format.c_str(),
+			effective_codec.c_str(), hub->name.c_str());
+
+		dest->tcp_branch = gst_tcp_branch_start(
+			master_pipe,
+			dest->name.c_str(),
+			dest->tcp_host.c_str(),
+			dest->tcp_port.c_str(),
+			effective_enc.c_str(),
+			dest->tcp_format.c_str()
+		);
+
+		if (!dest->tcp_branch) {
+			blog(LOG_ERROR, "[obs-gstreamer-dock] Failed to start TCP server branch");
+			cleanup_unused_master_pipeline(hub);
+			return false;
+		}
+		dest->is_active = true;
+		blog(LOG_INFO, "[obs-gstreamer-dock] TCP server branch '%s' active on %s:%s",
+			dest->name.c_str(), dest->tcp_host.c_str(), dest->tcp_port.c_str());
+		export_dock_status_json();
+		return true;
 	}
 
 	cleanup_unused_master_pipeline(hub);
@@ -789,6 +842,7 @@ public:
 		m_typeCombo->addItem("RTSP Stream", DEST_TYPE_RTSP);
 		m_typeCombo->addItem("WebRTC (WHEP)", DEST_TYPE_WEBRTC);
 		m_typeCombo->addItem("Custom Pipeline Sink", DEST_TYPE_CUSTOM);
+		m_typeCombo->addItem("TCP Server (tcpserversink)", DEST_TYPE_TCPSERVERSINK);
 		int typeIdx = m_typeCombo->findData((int)dest->type);
 		if (typeIdx >= 0) m_typeCombo->setCurrentIndex(typeIdx);
 		form->addRow("Type:", m_typeCombo);
@@ -887,6 +941,72 @@ public:
 		customLayout->addWidget(m_customPipeEdit, 1);
 		m_typeStack->addWidget(m_customGroup);
 
+		/* TCP Server (tcpserversink) Section */
+		m_tcpGroup = new QGroupBox("TCP Server (tcpserversink) Settings", this);
+		QFormLayout *tcpForm = new QFormLayout(m_tcpGroup);
+		tcpForm->setSpacing(8);
+		tcpForm->setContentsMargins(10, 8, 10, 8);
+		tcpForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+		m_tcpHostEdit = new QLineEdit(QString::fromStdString(dest->tcp_host), this);
+		m_tcpHostEdit->setPlaceholderText("0.0.0.0");
+		m_tcpPortEdit = new QLineEdit(QString::fromStdString(dest->tcp_port), this);
+		m_tcpPortEdit->setPlaceholderText("5000");
+		m_tcpFormatCombo = new QComboBox(this);
+		m_tcpFormatCombo->addItem("GDP (gdppay / gdpdepay)", "gdp");
+		m_tcpFormatCombo->addItem("MPEG-TS (mpegtsmux)", "mpegts");
+		m_tcpFormatCombo->addItem("Raw H.264/H.265 Byte-Stream", "raw");
+		int tcpFmtIdx = m_tcpFormatCombo->findData(QString::fromStdString(dest->tcp_format));
+		if (tcpFmtIdx >= 0) m_tcpFormatCombo->setCurrentIndex(tcpFmtIdx);
+		tcpForm->addRow("Bind Host:", m_tcpHostEdit);
+		tcpForm->addRow("TCP Port:", m_tcpPortEdit);
+		tcpForm->addRow("Format / Framing:", m_tcpFormatCombo);
+
+		QHBoxLayout *tcpUrlLayout = new QHBoxLayout();
+		m_tcpUrlDisplay = new QLineEdit(this);
+		m_tcpUrlDisplay->setReadOnly(true);
+		m_tcpUrlDisplay->setStyleSheet("background-color: #1e222b; color: #38bdf8; font-weight: bold; padding: 4px; border-radius: 3px; border: 1px solid #334155;");
+		QPushButton *btnCopyTcpUrl = new QPushButton("Copy URL", this);
+		btnCopyTcpUrl->setToolTip("Copy TCP stream URL to clipboard");
+		QPushButton *btnCopyTcpPipe = new QPushButton("Copy OBS Source Pipeline", this);
+		btnCopyTcpPipe->setToolTip("Copy complete ready-to-paste GStreamer Source pipeline for OBS");
+		tcpUrlLayout->addWidget(m_tcpUrlDisplay, 1);
+		tcpUrlLayout->addWidget(btnCopyTcpUrl);
+		tcpUrlLayout->addWidget(btnCopyTcpPipe);
+		tcpForm->addRow("Client URL:", tcpUrlLayout);
+
+		auto updateTcpUrl = [this]() {
+			QString h = m_tcpHostEdit->text().trimmed();
+			if (h.isEmpty() || h == "0.0.0.0") h = "127.0.0.1";
+			QString p = m_tcpPortEdit->text().trimmed();
+			if (p.isEmpty()) p = "5000";
+			m_tcpUrlDisplay->setText(QString("tcp://%1:%2").arg(h, p));
+		};
+		connect(m_tcpHostEdit, &QLineEdit::textChanged, updateTcpUrl);
+		connect(m_tcpPortEdit, &QLineEdit::textChanged, updateTcpUrl);
+		updateTcpUrl();
+
+		connect(btnCopyTcpUrl, &QPushButton::clicked, [this]() {
+			QGuiApplication::clipboard()->setText(m_tcpUrlDisplay->text().trimmed());
+		});
+		connect(btnCopyTcpPipe, &QPushButton::clicked, [this]() {
+			QString h = m_tcpHostEdit->text().trimmed();
+			if (h.isEmpty() || h == "0.0.0.0") h = "127.0.0.1";
+			QString p = m_tcpPortEdit->text().trimmed();
+			if (p.isEmpty()) p = "5000";
+			QString fmt = m_tcpFormatCombo->currentData().toString();
+			QString pipe;
+			if (fmt == "raw") {
+				pipe = QString("tcpclientsrc host=%1 port=%2 ! h264parse ! d3d11h264dec ! video.").arg(h, p);
+			} else if (fmt == "gdp") {
+				pipe = QString("tcpclientsrc host=%1 port=%2 ! gdpdepay ! h264parse ! d3d11h264dec ! video.").arg(h, p);
+			} else {
+				pipe = QString("tcpclientsrc host=%1 port=%2 ! tsdemux ! h264parse ! d3d11h264dec ! video.").arg(h, p);
+			}
+			QGuiApplication::clipboard()->setText(pipe);
+		});
+
+		m_typeStack->addWidget(m_tcpGroup);
+
 		layout->addLayout(form);
 		layout->addWidget(m_typeStack, 1);
 
@@ -915,6 +1035,8 @@ private:
 			m_typeStack->setCurrentWidget(m_webrtcGroup);
 		else if (t == DEST_TYPE_CUSTOM)
 			m_typeStack->setCurrentWidget(m_customGroup);
+		else if (t == DEST_TYPE_TCPSERVERSINK)
+			m_typeStack->setCurrentWidget(m_tcpGroup);
 	}
 
 	void saveAndClose()
@@ -934,6 +1056,12 @@ private:
 		m_dest->webrtc_web_root = m_webrtcRootEdit->text().toStdString();
 
 		m_dest->custom_pipeline = m_customPipeEdit->toPlainText().toStdString();
+
+		m_dest->tcp_host = m_tcpHostEdit->text().trimmed().toStdString();
+		if (m_dest->tcp_host.empty()) m_dest->tcp_host = "0.0.0.0";
+		m_dest->tcp_port = m_tcpPortEdit->text().trimmed().toStdString();
+		if (m_dest->tcp_port.empty()) m_dest->tcp_port = "5000";
+		m_dest->tcp_format = m_tcpFormatCombo->currentData().toString().toStdString();
 
 		accept();
 	}
@@ -959,6 +1087,12 @@ private:
 
 	QGroupBox *m_customGroup;
 	QPlainTextEdit *m_customPipeEdit;
+
+	QGroupBox *m_tcpGroup;
+	QLineEdit *m_tcpHostEdit;
+	QLineEdit *m_tcpPortEdit;
+	QComboBox *m_tcpFormatCombo;
+	QLineEdit *m_tcpUrlDisplay;
 };
 
 /* --------------------------------------------------------------------------
@@ -1158,6 +1292,11 @@ public:
 		connect(btnSave, &QPushButton::clicked, this, &GstMasterDetailDialog::saveAndClose);
 		connect(btnClose, &QPushButton::clicked, this, &QDialog::accept);
 
+		m_statusTimer = new QTimer(this);
+		m_statusTimer->setInterval(1000);
+		connect(m_statusTimer, &QTimer::timeout, this, &GstMasterDetailDialog::updateTcpClientCounts);
+		m_statusTimer->start();
+
 		refreshDestList();
 	}
 
@@ -1272,18 +1411,41 @@ private:
 		}
 	}
 
+	void updateTcpClientCounts()
+	{
+		bool changed = false;
+		for (auto &row : m_tcpDescLabels) {
+			if (row.idx >= m_hub->destinations.size()) continue;
+			const auto &dest = m_hub->destinations[row.idx];
+			if (dest->type != DEST_TYPE_TCPSERVERSINK || !dest->is_active || !dest->tcp_branch) continue;
+			int clients = gst_render_hub_get_branch_client_count(dest->tcp_branch);
+			if (clients != row.lastClients) {
+				row.lastClients = clients;
+				QString statusStr = QString("Running (%1 client%2)").arg(clients).arg(clients == 1 ? "" : "s");
+				row.label->setText(QString("Target: %1  |  Status: %2%3").arg(row.targetStr, statusStr, row.autoStr));
+				changed = true;
+			}
+		}
+		if (changed) {
+			export_dock_status_json();
+		}
+	}
+
 	void refreshDestList()
 	{
 		int selectedRow = m_destList->currentRow();
+		m_tcpDescLabels.clear();
 		m_destList->clear();
 
 		for (size_t i = 0; i < m_hub->destinations.size(); i++) {
 			const auto &dest = m_hub->destinations[i];
 
 			QString typeBadge = (dest->type == DEST_TYPE_RTSP) ? "RTSP" :
-			                    (dest->type == DEST_TYPE_WEBRTC) ? "WebRTC" : "Custom";
+			                    (dest->type == DEST_TYPE_WEBRTC) ? "WebRTC" :
+			                    (dest->type == DEST_TYPE_TCPSERVERSINK) ? "TCP" : "Custom";
 
 			QString targetStr;
+			int tcpClients = 0;
 			if (dest->type == DEST_TYPE_RTSP) {
 				QString p = QString::fromStdString(dest->rtsp_port).trimmed();
 				if (p.isEmpty()) p = "8554";
@@ -1293,11 +1455,24 @@ private:
 				targetStr = QString("rtsp://127.0.0.1:%1%2").arg(p, m);
 			} else if (dest->type == DEST_TYPE_WEBRTC) {
 				targetStr = QString("WHEP Port %1").arg(QString::fromStdString(dest->webrtc_port));
+			} else if (dest->type == DEST_TYPE_TCPSERVERSINK) {
+				QString h = QString::fromStdString(dest->tcp_host).trimmed();
+				if (h.isEmpty() || h == "0.0.0.0") h = "127.0.0.1";
+				QString p = QString::fromStdString(dest->tcp_port).trimmed();
+				if (p.isEmpty()) p = "5000";
+				targetStr = QString("tcp://%1:%2").arg(h, p);
+				if (dest->is_active && dest->tcp_branch) {
+					tcpClients = gst_render_hub_get_branch_client_count(dest->tcp_branch);
+				}
 			} else {
 				targetStr = "Custom Pipeline";
 			}
 
-			QString statusStr = dest->is_active ? "Running" : "Stopped";
+			QString statusStr = dest->is_active
+				? ((dest->type == DEST_TYPE_TCPSERVERSINK)
+					? QString("Running (%1 client%2)").arg(tcpClients).arg(tcpClients == 1 ? "" : "s")
+					: QString("Running"))
+				: QString("Stopped");
 			QString autoStr = dest->autostart ? " • Autostart" : "";
 
 			QWidget *rowWidget = new QWidget();
@@ -1329,6 +1504,9 @@ private:
 			QLabel *descLabel = new QLabel(QString("Target: %1  |  Status: %2%3").arg(targetStr, statusStr, autoStr), rowWidget);
 			descLabel->setStyleSheet("color: #94a3b8; font-size: 11px;");
 			infoLayout->addWidget(descLabel);
+			if (dest->type == DEST_TYPE_TCPSERVERSINK && dest->is_active) {
+				m_tcpDescLabels.push_back({ i, descLabel, tcpClients, targetStr, autoStr });
+			}
 
 			rowLayout->addLayout(infoLayout, 1);
 
@@ -1361,7 +1539,7 @@ private:
 				"  color: #636b7b;"
 				"}";
 
-			if (dest->type == DEST_TYPE_RTSP) {
+			if (dest->type == DEST_TYPE_RTSP || dest->type == DEST_TYPE_TCPSERVERSINK) {
 				QString copyUrl = targetStr;
 				QPushButton *btnCopy = new QPushButton("Copy URL", rowWidget);
 				btnCopy->setFixedHeight(24);
@@ -1550,6 +1728,16 @@ private:
 	QSpinBox *m_keyintSpin;
 	QPlainTextEdit *m_customPipeEdit;
 	QListWidget *m_destList;
+
+	struct TcpRowStatus {
+		size_t idx;
+		QLabel *label;
+		int lastClients;
+		QString targetStr;
+		QString autoStr;
+	};
+	std::vector<TcpRowStatus> m_tcpDescLabels;
+	QTimer *m_statusTimer;
 
 	CollapsibleSection *m_secSource;
 	CollapsibleSection *m_secEncoder;

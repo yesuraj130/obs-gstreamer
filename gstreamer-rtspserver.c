@@ -29,14 +29,17 @@ struct gst_hub_server_entry {
 
 struct gst_hub_branch {
 	char *name;
+	char *host;
 	char *service;
 	char *mount_point;
 	bool active;
 	bool is_pipeline;
+	bool is_tcp;
 	bool has_first_pts;
 	GstClockTime first_pts;
 	int client_count;
 	GstElement *appsrc;
+	GstElement *tcp_sink;
 	GstElement *pipe;
 	GMutex lock;
 
@@ -490,6 +493,264 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 	return branch;
 }
 
+static void tcp_client_added_cb(GstElement *sink, GObject *socket, gpointer user_data)
+{
+	UNUSED_PARAMETER(sink);
+	UNUSED_PARAMETER(socket);
+	struct gst_hub_branch *branch = (struct gst_hub_branch *)user_data;
+	if (!branch) return;
+
+	g_mutex_lock(&branch->lock);
+	if (!branch->active) {
+		g_mutex_unlock(&branch->lock);
+		return;
+	}
+
+	branch->client_count++;
+	int current_clients = branch->client_count;
+	if (current_clients == 1) {
+		branch->has_first_pts = false;
+	}
+	bool need_subscribe = (branch->sub == NULL && branch->pipeline != NULL);
+	gst_master_pipeline_t *pipeline = branch->pipeline;
+	g_mutex_unlock(&branch->lock);
+
+	if (need_subscribe && pipeline) {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (clients=%d): subscribing '%s' to master pipeline",
+			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
+			current_clients, branch->name ? branch->name : "TCP");
+		gst_pipeline_subscriber_t *new_sub = gst_master_pipeline_subscribe(pipeline, rtsp_frame_cb, branch, branch->name);
+		g_mutex_lock(&branch->lock);
+		if (!branch->active || branch->client_count <= 0 || branch->sub != NULL) {
+			g_mutex_unlock(&branch->lock);
+			if (new_sub) {
+				gst_master_pipeline_unsubscribe(pipeline, new_sub);
+			}
+		} else {
+			branch->sub = new_sub;
+			g_mutex_unlock(&branch->lock);
+		}
+	} else {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (total clients=%d)",
+			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
+			current_clients);
+	}
+
+	if (pipeline) {
+		gst_master_pipeline_request_keyframe(pipeline);
+	}
+}
+
+static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status, gpointer user_data)
+{
+	UNUSED_PARAMETER(sink);
+	UNUSED_PARAMETER(socket);
+	UNUSED_PARAMETER(status);
+	struct gst_hub_branch *branch = (struct gst_hub_branch *)user_data;
+	if (!branch) return;
+
+	g_mutex_lock(&branch->lock);
+	if (!branch->active) {
+		g_mutex_unlock(&branch->lock);
+		return;
+	}
+
+	if (branch->client_count > 0) branch->client_count--;
+	int remaining = branch->client_count;
+	gst_pipeline_subscriber_t *sub_to_unsub = NULL;
+	gst_master_pipeline_t *pipeline = branch->pipeline;
+
+	if (remaining == 0) {
+		branch->has_first_pts = false;
+		sub_to_unsub = branch->sub;
+		branch->sub = NULL;
+	}
+	g_mutex_unlock(&branch->lock);
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client disconnected on %s:%s (remaining=%d)",
+		branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
+		remaining);
+
+	if (sub_to_unsub && pipeline) {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] All TCP clients disconnected on %s:%s: unsubscribing '%s' from master pipeline",
+			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
+			branch->name ? branch->name : "TCP");
+		gst_master_pipeline_unsubscribe(pipeline, sub_to_unsub);
+	}
+}
+
+struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
+                                            const char *name,
+                                            const char *host,
+                                            const char *service,
+                                            const char *encoder_type,
+                                            const char *format)
+{
+	if (!pipeline) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Cannot start TCP server branch '%s': master_pipe is NULL",
+			name ? name : "unnamed");
+		return NULL;
+	}
+
+	const char *requested_host = "0.0.0.0";
+	char host_buf[256] = {0};
+	if (host) {
+		const char *h = host;
+		while (*h == ' ' || *h == '\t') h++;
+		if (*h != '\0') {
+			g_strlcpy(host_buf, h, sizeof(host_buf));
+			g_strchomp(host_buf);
+			if (host_buf[0] != '\0') requested_host = host_buf;
+		}
+	}
+
+	int port_num = 5000;
+	if (service) {
+		const char *s = service;
+		while (*s == ' ' || *s == '\t') s++;
+		if (*s != '\0') {
+			char *endptr = NULL;
+			gint64 parsed = g_ascii_strtoll(s, &endptr, 10);
+			if (parsed >= 1 && parsed <= 65535 && endptr != s &&
+			    (*endptr == '\0' || *endptr == ' ' || *endptr == '\t')) {
+				port_num = (int)parsed;
+			} else {
+				blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Invalid TCP port '%s' for branch '%s'",
+					service, name ? name : "TCP Server");
+				return NULL;
+			}
+		}
+	}
+	char port_str[16] = {0};
+	g_snprintf(port_str, sizeof(port_str), "%d", port_num);
+
+	const char *fmt = (format && format[0]) ? format : "gdp";
+
+	g_mutex_lock(&g_hub_mutex);
+
+	/* Collision check: ensure another active TCP server branch isn't already bound to the same port */
+	for (struct gst_hub_branch *b = g_branches; b; b = b->next) {
+		if (b->active && b->is_tcp && g_strcmp0(b->service, port_str) == 0 &&
+		    (g_strcmp0(b->host, requested_host) == 0 ||
+		     g_strcmp0(b->host, "0.0.0.0") == 0 ||
+		     g_strcmp0(requested_host, "0.0.0.0") == 0)) {
+			blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Cannot start TCP server branch '%s': %s:%s is already in use by active branch '%s'",
+				name ? name : "TCP Server", requested_host, port_str, b->name ? b->name : "Unknown");
+			g_mutex_unlock(&g_hub_mutex);
+			return NULL;
+		}
+	}
+
+	const char *pipe_codec = gst_master_pipeline_get_codec(pipeline);
+	bool is_hevc = (pipe_codec && g_strcmp0(pipe_codec, "h265") == 0) ||
+	               (encoder_type && (strstr(encoder_type, "h265") != NULL || strstr(encoder_type, "hevc") != NULL));
+	const char *caps_str = is_hevc
+		? "video/x-h265, stream-format=byte-stream, alignment=au"
+		: "video/x-h264, stream-format=byte-stream, alignment=au";
+	const char *parser_str = is_hevc ? "h265parse config-interval=-1" : "h264parse config-interval=-1";
+
+	char *launch_str = NULL;
+	if (g_strcmp0(fmt, "raw") == 0) {
+		launch_str = g_strdup_printf(
+			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
+			"caps=\"%s\" ! %s ! tcpserversink name=tcp_sink",
+			caps_str, parser_str);
+	} else if (g_strcmp0(fmt, "mpegts") == 0) {
+		launch_str = g_strdup_printf(
+			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
+			"caps=\"%s\" ! %s ! mpegtsmux alignment=7 ! tcpserversink name=tcp_sink",
+			caps_str, parser_str);
+	} else {
+		launch_str = g_strdup_printf(
+			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
+			"caps=\"%s\" ! %s ! gdppay ! tcpserversink name=tcp_sink",
+			caps_str, parser_str);
+	}
+
+	GError *err = NULL;
+	GstElement *pipe = gstreamer_parse_launch_checked(launch_str, &err);
+	if (err || !pipe) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse TCP server pipeline '%s' (%s): %s",
+			name ? name : "TCP Server", launch_str ? launch_str : "", err ? err->message : "unknown error");
+		if (err) g_error_free(err);
+		if (pipe) gst_object_unref(pipe);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+
+	GstElement *appsrc = gst_bin_get_by_name(GST_BIN(pipe), "appsrc_video");
+	GstElement *tcp_sink = gst_bin_get_by_name(GST_BIN(pipe), "tcp_sink");
+	if (!appsrc || !tcp_sink) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server pipeline '%s' missing appsrc_video or tcp_sink element",
+			name ? name : "TCP Server");
+		if (appsrc) gst_object_unref(appsrc);
+		if (tcp_sink) gst_object_unref(tcp_sink);
+		gst_object_unref(pipe);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+
+	gst_app_src_set_stream_type(GST_APP_SRC(appsrc), GST_APP_STREAM_TYPE_STREAM);
+	gst_app_src_set_latency(GST_APP_SRC(appsrc), 0, 0);
+
+	g_object_set(tcp_sink,
+		"host", requested_host,
+		"port", port_num,
+		"sync", FALSE,
+		NULL);
+	gst_util_set_object_arg(G_OBJECT(tcp_sink), "sync-method", "latest-keyframe");
+	gst_util_set_object_arg(G_OBJECT(tcp_sink), "recover-policy", "resync-keyframe");
+
+	struct gst_hub_branch *branch = bzalloc(sizeof(struct gst_hub_branch));
+	branch->name = bstrdup(name ? name : "TCP Server");
+	branch->host = bstrdup(requested_host);
+	branch->service = bstrdup(port_str);
+	branch->is_pipeline = true;
+	branch->is_tcp = true;
+	branch->pipeline = pipeline;
+	branch->pipe = pipe;
+	branch->appsrc = appsrc;
+	branch->tcp_sink = tcp_sink;
+	branch->active = true;
+	g_mutex_init(&branch->lock);
+
+	g_signal_connect(tcp_sink, "client-added", G_CALLBACK(tcp_client_added_cb), branch);
+	g_signal_connect(tcp_sink, "client-removed", G_CALLBACK(tcp_client_removed_cb), branch);
+
+	if (gst_element_set_state(branch->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server branch '%s' failed to bind/listen on %s:%s",
+			branch->name, requested_host, port_str);
+		g_mutex_lock(&branch->lock);
+		branch->active = false;
+		g_mutex_unlock(&branch->lock);
+		gst_element_set_state(branch->pipe, GST_STATE_NULL);
+		g_signal_handlers_disconnect_by_data(branch->tcp_sink, branch);
+		gst_object_unref(branch->tcp_sink);
+		gst_object_unref(branch->appsrc);
+		gst_object_unref(branch->pipe);
+		bfree(branch->name);
+		bfree(branch->host);
+		bfree(branch->service);
+		g_mutex_clear(&branch->lock);
+		bfree(branch);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+
+	branch->next = g_branches;
+	g_branches = branch;
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP server branch '%s' listening on tcp://%s:%s (format=%s, codec=%s): %s",
+		branch->name, requested_host, port_str, fmt, is_hevc ? "h265" : "h264", launch_str);
+	g_free(launch_str);
+
+	g_mutex_unlock(&g_hub_mutex);
+	return branch;
+}
+
 struct gst_hub_branch *gst_render_hub_start_pipeline_branch(const char *name, const char *source_type, const char *source_name, const char *pipeline_str)
 {
 	UNUSED_PARAMETER(source_type);
@@ -715,9 +976,16 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	gst_master_pipeline_t *pipeline = branch->pipeline;
 	branch->pipeline = NULL;
 
-	if (branch->appsrc) {
-		gst_object_unref(branch->appsrc);
-		branch->appsrc = NULL;
+	GstElement *appsrc_to_unref = branch->appsrc;
+	branch->appsrc = NULL;
+
+	GstElement *tcp_sink_to_unref = branch->tcp_sink;
+	branch->tcp_sink = NULL;
+
+	GstElement *pipe_to_stop = NULL;
+	if (branch->is_pipeline) {
+		pipe_to_stop = branch->pipe;
+		branch->pipe = NULL;
 	}
 
 	if (branch->media) {
@@ -726,13 +994,7 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 		branch->media = NULL;
 	}
 
-	if (branch->is_pipeline) {
-		if (branch->pipe) {
-			gst_element_set_state(branch->pipe, GST_STATE_NULL);
-			gst_object_unref(branch->pipe);
-			branch->pipe = NULL;
-		}
-	} else {
+	if (!branch->is_pipeline) {
 		if (branch->factory) {
 			g_signal_handlers_disconnect_by_data(branch->factory, branch);
 			if (branch->server_entry && branch->server_entry->mounts && branch->mount_point) {
@@ -749,6 +1011,20 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 
 	g_mutex_unlock(&branch->lock);
 
+	if (pipe_to_stop) {
+		gst_element_set_state(pipe_to_stop, GST_STATE_NULL);
+	}
+	if (tcp_sink_to_unref) {
+		g_signal_handlers_disconnect_by_data(tcp_sink_to_unref, branch);
+		gst_object_unref(tcp_sink_to_unref);
+	}
+	if (appsrc_to_unref) {
+		gst_object_unref(appsrc_to_unref);
+	}
+	if (pipe_to_stop) {
+		gst_object_unref(pipe_to_stop);
+	}
+
 	if (sub_to_unsub && pipeline) {
 		gst_master_pipeline_unsubscribe(pipeline, sub_to_unsub);
 	}
@@ -757,6 +1033,7 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 		branch->name ? branch->name : "unnamed");
 
 	bfree(branch->name);
+	bfree(branch->host);
 	bfree(branch->service);
 	bfree(branch->mount_point);
 	g_mutex_clear(&branch->lock);
@@ -774,6 +1051,16 @@ void gst_render_hub_stop_branch(struct gst_hub_branch *branch)
 bool gst_render_hub_is_branch_active(const struct gst_hub_branch *branch)
 {
 	return branch != NULL && branch->active;
+}
+
+int gst_render_hub_get_branch_client_count(const struct gst_hub_branch *branch)
+{
+	if (!branch) return 0;
+	struct gst_hub_branch *mutable_branch = (struct gst_hub_branch *)branch;
+	g_mutex_lock(&mutable_branch->lock);
+	int count = mutable_branch->active ? mutable_branch->client_count : 0;
+	g_mutex_unlock(&mutable_branch->lock);
+	return count;
 }
 
 void gst_render_hub_shutdown(void)
