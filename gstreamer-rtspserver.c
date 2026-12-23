@@ -307,7 +307,10 @@ static GstElement *hub_rtsp_media_factory_create_element(GstRTSPMediaFactory *fa
 		bname ? bname : "RTSP");
 
 	GError *err = NULL;
-	GstElement *bin = gst_parse_bin_from_description(launch, TRUE, &err);
+	/* Do NOT ghost unlinked src pads: ghosting pay0:src links it to an internal
+	 * proxy pad, causing gst_rtsp_media_create_stream() to abort with
+	 * assertion failed: (pad_link == GST_PAD_LINK_OK) in gst-rtsp-server. */
+	GstElement *bin = gst_parse_bin_from_description(launch, FALSE, &err);
 	if (err || !bin) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse RTSP branch bin '%s' (%s): %s",
 			bname ? bname : "RTSP",
@@ -315,6 +318,28 @@ static GstElement *hub_rtsp_media_factory_create_element(GstRTSPMediaFactory *fa
 			err ? err->message : "unknown error");
 		if (err) g_error_free(err);
 		if (bin) gst_object_unref(bin);
+		g_free(launch);
+		g_free(bname);
+		return NULL;
+	}
+
+	/* Expose only the unlinked sink pad so attach_or_link_branch() can link hub_tee -> bin:sink. */
+	GstPad *sink_target = gst_bin_find_unlinked_pad(GST_BIN(bin), GST_PAD_SINK);
+	if (!sink_target) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] RTSP branch bin '%s' has no unlinked sink pad (%s)",
+			bname ? bname : "RTSP", launch);
+		gst_object_unref(bin);
+		g_free(launch);
+		g_free(bname);
+		return NULL;
+	}
+	GstPad *ghost_sink = gst_ghost_pad_new("sink", sink_target);
+	gst_object_unref(sink_target);
+	if (!ghost_sink || !gst_element_add_pad(bin, ghost_sink)) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to add ghost sink pad to RTSP branch bin '%s'",
+			bname ? bname : "RTSP");
+		if (ghost_sink) gst_object_unref(ghost_sink);
+		gst_object_unref(bin);
 		g_free(launch);
 		g_free(bname);
 		return NULL;
