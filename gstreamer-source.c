@@ -71,7 +71,7 @@ static inline GstElement *ref_pipeline(struct gstreamer_source_data *data)
 	return pipe;
 }
 
-static inline bool has_pipeline(struct gstreamer_source_data *data)
+static inline bool source_has_pipeline(struct gstreamer_source_data *data)
 {
 	if (!data) return false;
 	g_mutex_lock(&data->pipe_mutex);
@@ -1045,7 +1045,7 @@ static bool start_locked(struct gstreamer_source_data *data, obs_data_t *setting
 	g_mutex_unlock(&data->retry_mutex);
 
 	create_pipeline(data, settings);
-	if (!has_pipeline(data))
+	if (!source_has_pipeline(data))
 		return !(retry_enabled && has_pipeline);
 
 	GstElement *pipe = ref_pipeline(data);
@@ -1150,7 +1150,7 @@ void gstreamer_source_update(void *user_data, obs_data_t *settings)
 	bool unchanged = false;
 	g_mutex_lock(&data->state_mutex);
 	enum obs_media_state cur_state = (enum obs_media_state)g_atomic_int_get(&data->obs_media_state);
-	if (has_pipeline(data) && sig && data->last_settings_sig &&
+	if (source_has_pipeline(data) && sig && data->last_settings_sig &&
 	    strcmp(sig, data->last_settings_sig) == 0 &&
 	    cur_state != OBS_MEDIA_STATE_ERROR &&
 	    cur_state != OBS_MEDIA_STATE_ENDED &&
@@ -1172,7 +1172,7 @@ void gstreamer_source_show(void *user_data)
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
 	if (!data) return;
 
-	if (!has_pipeline(data))
+	if (!source_has_pipeline(data))
 	{
 		const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
 		blog(LOG_INFO, "[obs-gstreamer-source] %s: Source shown, starting pipeline", source_name ? source_name : "gstreamer-source");
