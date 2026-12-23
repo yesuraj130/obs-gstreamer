@@ -374,12 +374,12 @@ static void load_dock_config(obs_data_t *save_data)
 		hub->keyint_sec = obs_data_has_user_value(hubObj, "keyint_sec")
 			? (int)obs_data_get_int(hubObj, "keyint_sec")
 			: 1;
-		int slots = obs_data_has_user_value(hubObj, "gpu_buffer_slots")
+		int gpu_slots = obs_data_has_user_value(hubObj, "gpu_buffer_slots")
 			? (int)obs_data_get_int(hubObj, "gpu_buffer_slots")
 			: GST_MASTER_DEFAULT_GPU_SLOTS;
-		if (slots < 1) slots = 1;
-		if (slots > GST_MASTER_MAX_GPU_SLOTS) slots = GST_MASTER_MAX_GPU_SLOTS;
-		hub->gpu_buffer_slots = slots;
+		if (gpu_slots < 1) gpu_slots = 1;
+		if (gpu_slots > GST_MASTER_MAX_GPU_SLOTS) gpu_slots = GST_MASTER_MAX_GPU_SLOTS;
+		hub->gpu_buffer_slots = gpu_slots;
 		hub->master_pipeline = read_data_string(hubObj, "master_pipeline");
 
 		obs_data_array_t *destsArray = obs_data_get_array(hubObj, "destinations");
