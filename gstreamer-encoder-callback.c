@@ -13,6 +13,10 @@
 
 struct encoder_private_data {
 	obs_encoder_t *encoder;
+	GMutex lock;
+	GCond idle_cond;
+	gint in_flight;
+	bool destroying;
 	gst_master_pipeline_t *pipeline;
 	bool active;
 };
@@ -34,6 +38,8 @@ static void *encoder_cb_create(obs_data_t *settings, obs_encoder_t *encoder)
 {
 	UNUSED_PARAMETER(settings);
 	struct encoder_private_data *data = bzalloc(sizeof(struct encoder_private_data));
+	g_mutex_init(&data->lock);
+	g_cond_init(&data->idle_cond);
 	data->encoder = encoder;
 	data->active = false;
 	return data;
@@ -42,7 +48,10 @@ static void *encoder_cb_create(obs_data_t *settings, obs_encoder_t *encoder)
 static void encoder_cb_destroy(void *p)
 {
 	struct encoder_private_data *data = (struct encoder_private_data *)p;
-	if (data) bfree(data);
+	if (!data) return;
+	g_cond_clear(&data->idle_cond);
+	g_mutex_clear(&data->lock);
+	bfree(data);
 }
 
 static bool encoder_cb_encode_raw(void *p, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet)
@@ -51,7 +60,17 @@ static bool encoder_cb_encode_raw(void *p, struct encoder_frame *frame, struct e
 	if (received_packet) *received_packet = false;
 
 	struct encoder_private_data *data = (struct encoder_private_data *)p;
-	if (!data || !data->active || !data->pipeline || !frame) return true;
+	if (!data || !frame) return true;
+
+	g_mutex_lock(&data->lock);
+	if (!data->active || data->destroying || !data->pipeline)
+	{
+		g_mutex_unlock(&data->lock);
+		return true;
+	}
+	gst_master_pipeline_t *pipe = data->pipeline;
+	data->in_flight++;
+	g_mutex_unlock(&data->lock);
 
 	struct video_data vframe = {0};
 	for (int i = 0; i < MAX_AV_PLANES; i++)
@@ -60,7 +79,13 @@ static bool encoder_cb_encode_raw(void *p, struct encoder_frame *frame, struct e
 		vframe.linesize[i] = frame->linesize[i];
 	}
 	vframe.timestamp = (uint64_t)(frame->pts > 0 ? frame->pts : 0);
-	gst_master_pipeline_push_raw_video(data->pipeline, &vframe);
+	gst_master_pipeline_push_raw_video(pipe, &vframe);
+
+	g_mutex_lock(&data->lock);
+	data->in_flight--;
+	if (data->in_flight == 0)
+		g_cond_broadcast(&data->idle_cond);
+	g_mutex_unlock(&data->lock);
 	return true;
 }
 
@@ -169,16 +194,31 @@ struct gst_encoder_callback
 	obs_source_t *source;
 	obs_view_t *view;
 	video_t *custom_video;
+	GMutex state_mutex;
+	bool destroying;
 	bool active;
 };
 
 static void pipeline_state_change(bool active, void *user_data)
 {
 	gst_encoder_callback_t *cb = (gst_encoder_callback_t *)user_data;
-	if (!cb || !cb->output || !cb->encoder) return;
+	if (!cb) return;
+
+	g_mutex_lock(&cb->state_mutex);
+	if (cb->destroying || !cb->output || !cb->encoder)
+	{
+		g_mutex_unlock(&cb->state_mutex);
+		return;
+	}
 
 	struct encoder_private_data *priv = (struct encoder_private_data *)obs_encoder_get_type_data(cb->encoder);
-	if (priv) priv->active = active;
+	if (priv)
+	{
+		g_mutex_lock(&priv->lock);
+		if (!priv->destroying)
+			priv->active = active;
+		g_mutex_unlock(&priv->lock);
+	}
 	cb->active = active;
 
 	if (active && !obs_output_active(cb->output))
@@ -189,11 +229,13 @@ static void pipeline_state_change(bool active, void *user_data)
 	{
 		obs_output_stop(cb->output);
 	}
+	g_mutex_unlock(&cb->state_mutex);
 }
 
 gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, const char *scene_name, const char *item_name, const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t fps_num, uint32_t fps_den)
 {
 	gst_encoder_callback_t *cb = bzalloc(sizeof(gst_encoder_callback_t));
+	g_mutex_init(&cb->state_mutex);
 	cb->source_type = type;
 
 	struct obs_video_info ovi = {};
@@ -215,6 +257,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 		if (!cb->source)
 		{
 			blog(LOG_ERROR, "[obs-gstreamer-encoder-callback] Failed to resolve target OBS source");
+			g_mutex_clear(&cb->state_mutex);
 			bfree(cb);
 			return NULL;
 		}
@@ -235,6 +278,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 	if (!cb->pipeline)
 	{
 		if (cb->source) obs_source_release(cb->source);
+		g_mutex_clear(&cb->state_mutex);
 		bfree(cb);
 		return NULL;
 	}
@@ -245,6 +289,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 		blog(LOG_ERROR, "[obs-gstreamer-encoder-callback] Failed to create video encoder");
 		gst_master_pipeline_destroy(cb->pipeline);
 		if (cb->source) obs_source_release(cb->source);
+		g_mutex_clear(&cb->state_mutex);
 		bfree(cb);
 		return NULL;
 	}
@@ -252,8 +297,10 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 	struct encoder_private_data *priv = (struct encoder_private_data *)obs_encoder_get_type_data(cb->encoder);
 	if (priv)
 	{
+		g_mutex_lock(&priv->lock);
 		priv->pipeline = cb->pipeline;
 		priv->active = false;
+		g_mutex_unlock(&priv->lock);
 	}
 
 	cb->output = obs_output_create("gst_encoder_driver_output", "master_enc_driver", NULL, NULL);
@@ -263,6 +310,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 		obs_encoder_release(cb->encoder);
 		gst_master_pipeline_destroy(cb->pipeline);
 		if (cb->source) obs_source_release(cb->source);
+		g_mutex_clear(&cb->state_mutex);
 		bfree(cb);
 		return NULL;
 	}
@@ -293,18 +341,26 @@ void gst_encoder_callback_destroy(gst_encoder_callback_t *cb)
 {
 	if (!cb) return;
 
+	g_mutex_lock(&cb->state_mutex);
+	cb->destroying = true;
+	if (cb->output && obs_output_active(cb->output))
+		obs_output_stop(cb->output);
+	g_mutex_unlock(&cb->state_mutex);
+
 	if (cb->encoder)
 	{
 		struct encoder_private_data *priv = (struct encoder_private_data *)obs_encoder_get_type_data(cb->encoder);
 		if (priv)
 		{
+			g_mutex_lock(&priv->lock);
+			priv->destroying = true;
 			priv->active = false;
 			priv->pipeline = NULL;
+			while (priv->in_flight > 0)
+				g_cond_wait(&priv->idle_cond, &priv->lock);
+			g_mutex_unlock(&priv->lock);
 		}
 	}
-
-	if (cb->output) if (obs_output_active(cb->output)) obs_output_stop(cb->output);
-	
 
 	if (cb->pipeline)
 	{
@@ -341,5 +397,6 @@ void gst_encoder_callback_destroy(gst_encoder_callback_t *cb)
 		cb->source = NULL;
 	}
 
+	g_mutex_clear(&cb->state_mutex);
 	bfree(cb);
 }

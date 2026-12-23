@@ -609,10 +609,11 @@ static void session_free(gpointer data)
 	answer_ctx_unref(session->answer_ctx);
 	session->answer_ctx = NULL;
 	if (session->pending_msg) {
-		soup_server_message_set_status(session->pending_msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
-		compat_soup_server_message_unpause(session->webrtc ? session->webrtc->server : NULL,
-			session->pending_msg);
+		SoupServerMessage *msg = session->pending_msg;
 		session->pending_msg = NULL;
+		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
+		compat_soup_server_message_unpause(session->webrtc ? session->webrtc->server : NULL, msg);
+		g_object_unref(msg);
 	}
 	g_free(session->id);
 	g_free(session);
@@ -995,11 +996,14 @@ static gboolean idle_reply(gpointer user_data)
 
 	g_mutex_lock(&ctx->webrtc->sessions_lock);
 	struct whep_session *session = g_hash_table_lookup(ctx->webrtc->sessions, ctx->id);
+	SoupServerMessage *old_pending = NULL;
 	if (session) {
 		session->replied = true;
+		old_pending = session->pending_msg;
 		session->pending_msg = NULL;
 	}
 	g_mutex_unlock(&ctx->webrtc->sessions_lock);
+	g_clear_object(&old_pending);
 
 	char *location = g_strdup_printf("/whep/%s", ctx->id);
 	SoupMessageHeaders *headers = soup_server_message_get_response_headers(ctx->msg);
@@ -1046,20 +1050,36 @@ static void timeout_ctx_free(gpointer data)
 static gboolean answer_timeout(gpointer user_data)
 {
 	struct timeout_ctx *ctx = user_data;
+	SoupServerMessage *msg_to_reply = NULL;
+	SoupServer *server = NULL;
+	bool need_teardown = false;
 
 	g_mutex_lock(&ctx->webrtc->sessions_lock);
 	struct whep_session *session = g_hash_table_lookup(ctx->webrtc->sessions, ctx->id);
-	if (session && !session->replied && session->pending_msg) {
+	if (session) {
+		session->timeout_id = 0;
+		if (!session->replied) {
+			session->replied = true;
+			need_teardown = true;
+			if (session->pending_msg) {
+				msg_to_reply = session->pending_msg;
+				session->pending_msg = NULL;
+				server = ctx->webrtc->server;
+			}
+		}
+	}
+	g_mutex_unlock(&ctx->webrtc->sessions_lock);
+
+	if (msg_to_reply) {
 		blog(LOG_WARNING, "[obs-gstreamer] WHEP session %s: ICE gathering timed out -> 500",
 			ctx->id);
-		soup_server_message_set_status(session->pending_msg,
+		soup_server_message_set_status(msg_to_reply,
 			SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
-		compat_soup_server_message_unpause(ctx->webrtc ? ctx->webrtc->server : NULL, session->pending_msg);
-		session->pending_msg = NULL;
+		compat_soup_server_message_unpause(server, msg_to_reply);
+		g_object_unref(msg_to_reply);
 	}
-	if (session)
-		session->timeout_id = 0;
-	g_mutex_unlock(&ctx->webrtc->sessions_lock);
+	if (need_teardown)
+		session_teardown_async(ctx->webrtc, ctx->id);
 
 	return G_SOURCE_REMOVE;
 }
@@ -1188,21 +1208,36 @@ static void on_remote_description_set(GstPromise *promise, gpointer user_data)
 	}
 	gst_promise_unref(promise);
 
+	g_mutex_lock(&ctx->webrtc->branch_lifecycle_mutex);
 	g_mutex_lock(&ctx->webrtc->sessions_lock);
 	struct whep_session *session = lookup_answer_session_locked(ctx);
-	GstElement *queue = session && session->queue ? gst_object_ref(session->queue) : NULL;
-	GstElement *webrtcbin = session && session->webrtcbin ? gst_object_ref(session->webrtcbin) : NULL;
-	bool has_caps = session && session->sinkpad && gst_pad_has_current_caps(session->sinkpad);
+	bool valid = session && session->answer_ctx == ctx && session->queue && session->webrtcbin;
+	GstElement *queue = valid ? gst_object_ref(session->queue) : NULL;
+	GstElement *errorignore = (valid && session->errorignore) ? gst_object_ref(session->errorignore) : NULL;
+	GstElement *webrtcbin = valid ? gst_object_ref(session->webrtcbin) : NULL;
+	bool has_caps = valid && session->sinkpad && gst_pad_has_current_caps(session->sinkpad);
+	GstElement *pipe = ctx->webrtc->pipe ? gst_object_ref(ctx->webrtc->pipe) : NULL;
 	g_mutex_unlock(&ctx->webrtc->sessions_lock);
 	if (!queue || !webrtcbin) {
+		g_mutex_unlock(&ctx->webrtc->branch_lifecycle_mutex);
 		if (queue) gst_object_unref(queue);
+		if (errorignore) gst_object_unref(errorignore);
 		if (webrtcbin) gst_object_unref(webrtcbin);
+		if (pipe) gst_object_unref(pipe);
 		answer_ctx_unref(ctx);
 		return;
 	}
 
-	gst_element_sync_state_with_parent(queue);
-	gst_element_sync_state_with_parent(webrtcbin);
+	if (pipe && GST_OBJECT_PARENT(queue) == GST_OBJECT(pipe))
+		gst_element_sync_state_with_parent(queue);
+	if (pipe && errorignore && GST_OBJECT_PARENT(errorignore) == GST_OBJECT(pipe))
+		gst_element_sync_state_with_parent(errorignore);
+	if (pipe && GST_OBJECT_PARENT(webrtcbin) == GST_OBJECT(pipe))
+		gst_element_sync_state_with_parent(webrtcbin);
+	g_mutex_unlock(&ctx->webrtc->branch_lifecycle_mutex);
+	if (pipe) gst_object_unref(pipe);
+	if (errorignore) gst_object_unref(errorignore);
+
 	blog(LOG_INFO, "[obs-gstreamer] WHEP session %s: branch synced to PLAYING (sinkpad_caps=%s)",
 		ctx->session_id, has_caps ? "ready" : "waiting");
 	GArray *transceivers = NULL;
@@ -1399,8 +1434,8 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 			session->id);
 	}
 
-	// Build the RTP branch before applying the browser offer. Keep the
-	// payloader's negotiated RTP caps intact all the way into webrtcbin.
+	// Build the RTP branch under branch_lifecycle_mutex so webrtc->pipe cannot be detached/changed concurrently.
+	g_mutex_lock(&webrtc->branch_lifecycle_mutex);
 	gst_bin_add(GST_BIN(webrtc->pipe), session->queue);
 	if (session->errorignore)
 		gst_bin_add(GST_BIN(webrtc->pipe), session->errorignore);
@@ -1413,6 +1448,7 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 	if (sdp_result != GST_SDP_OK || !offer_sdp) {
 		blog(LOG_WARNING, "[obs-gstreamer] WHEP POST: invalid SDP offer -> 400");
 		discard_unregistered_session(webrtc, session);
+		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 		soup_server_message_set_status(msg, SOUP_STATUS_BAD_REQUEST, NULL);
 		return;
 	}
@@ -1517,6 +1553,7 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 			gst_sdp_message_free(offer_sdp_copy);
 		gst_sdp_message_free(offer_sdp);
 		discard_unregistered_session(webrtc, session);
+		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
 		return;
 	}
@@ -1528,6 +1565,7 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 		blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: failed to request webrtcbin sink pad -> 500");
 		gst_webrtc_session_description_free(offer);
 		discard_unregistered_session(webrtc, session);
+		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
 		return;
 	}
@@ -1572,13 +1610,10 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 		blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: failed to link viewer RTP branch -> 500");
 		gst_webrtc_session_description_free(offer);
 		discard_unregistered_session(webrtc, session);
+		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
 		return;
 	}
-
-	/* Serialize viewer attach/sync against master_branch attach/detach so no viewer links into NULL state
-	 * or re-attaches webrtc->pipe while a previous detach is still removing it. */
-	g_mutex_lock(&webrtc->branch_lifecycle_mutex);
 
 	g_mutex_lock(&webrtc->sessions_lock);
 	bool branch_live = webrtc->owns_pipeline || (webrtc->master_branch != NULL);
@@ -1590,10 +1625,10 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 		              (!session->errorignore || gst_element_sync_state_with_parent(session->errorignore)) &&
 		              gst_element_sync_state_with_parent(session->webrtcbin);
 		if (!synced) {
-			g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 			blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: failed to sync viewer branch -> 500");
 			gst_webrtc_session_description_free(offer);
 			discard_unregistered_session(webrtc, session);
+			g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 			soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
 			return;
 		}
@@ -1605,10 +1640,10 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 	if (!session->tee_pad || !queue_sink ||
 	    gst_pad_link(session->tee_pad, queue_sink) != GST_PAD_LINK_OK) {
 		if (queue_sink) gst_object_unref(queue_sink);
-		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 		blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: failed to link tee -> viewer queue -> 500");
 		gst_webrtc_session_description_free(offer);
 		discard_unregistered_session(webrtc, session);
+		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
 		return;
 	}
@@ -1635,13 +1670,13 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 		if (!new_branch) {
 			g_hash_table_steal(webrtc->sessions, session->id);
 			g_mutex_unlock(&webrtc->sessions_lock);
-			g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 			blog(LOG_ERROR, "[obs-gstreamer-webrtc] WHEP POST %s: failed to attach branch to master hub_tee -> 500",
 				session->id);
 			if (session->webrtcbin)
 				g_signal_handlers_disconnect_by_data(session->webrtcbin, webrtc);
 			gst_webrtc_session_description_free(offer);
 			discard_unregistered_session(webrtc, session);
+			g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
 			soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
 			return;
 		}
@@ -1691,7 +1726,7 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 		? gst_object_ref(session->webrtcbin) : NULL;
 	if (session_webrtcbin) {
 		session->answer_ctx = answer_ctx_ref(ctx);
-		session->pending_msg = msg;
+		session->pending_msg = g_object_ref(msg);
 		session->timeout_id = webrtc_timeout_add_seconds(
 			webrtc, ANSWER_TIMEOUT_SECONDS, answer_timeout, tctx, timeout_ctx_free);
 		compat_soup_server_message_pause(webrtc->server, msg);

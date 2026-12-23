@@ -1231,10 +1231,11 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 			hub->first_obs_pts = raw_obs_pts;
 			hub->gst_base_running_time = running;
 			out_pts = running;
+			hub->last_pts = out_pts;
 		}
 		else
 		{
-			out_pts = hub->last_pts ? (hub->last_pts + duration) : running;
+			out_pts = running;
 		}
 	}
 	else if (raw_obs_pts > 0 && raw_obs_pts >= hub->first_obs_pts)
@@ -1247,6 +1248,7 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 			hub->first_obs_pts = raw_obs_pts;
 			hub->gst_base_running_time = out_pts;
 		}
+		hub->last_pts = out_pts;
 	}
 	else
 	{
@@ -1257,9 +1259,9 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 			hub->first_obs_pts = raw_obs_pts;
 			hub->gst_base_running_time = out_pts;
 		}
+		hub->last_pts = out_pts;
 	}
 
-	hub->last_pts = out_pts;
 	g_mutex_unlock(&hub->pts_mutex);
 	return out_pts;
 }
@@ -2212,7 +2214,8 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	branch->sink_pad = sink_pad;
 	branch->name = bstrdup(name ? name : "Branch");
 	g_atomic_int_set(&branch->waiting_for_keyframe, wait_for_keyframe ? 1 : 0);
-	g_atomic_int_set(&branch->active, 1);
+	/* Keep active=0 until sync+link succeed and update_active_destinations(hub, 1) runs */
+	g_atomic_int_set(&branch->active, 0);
 
 	/* Add bin to hub->pipe WITHOUT holding branch_mutex so sync bus errors never deadlock */
 	if (!already_in_pipe && !gst_bin_add(GST_BIN(hub->pipe), branch_bin))
@@ -2285,9 +2288,31 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 		return NULL;
 	}
 
+	g_mutex_lock(&hub->branch_mutex);
+	bool aborted = branch->detaching || g_atomic_int_get(&branch->failed);
+	g_mutex_unlock(&hub->branch_mutex);
+	if (aborted)
+	{
+		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+		return NULL;
+	}
+
+	/* Increment active_destinations before flipping branch->active=1 so a racing detach never undercounts */
+	update_active_destinations(hub, 1);
+
+	g_mutex_lock(&hub->branch_mutex);
+	if (branch->detaching || g_atomic_int_get(&branch->failed))
+	{
+		g_mutex_unlock(&hub->branch_mutex);
+		update_active_destinations(hub, -1);
+		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+		return NULL;
+	}
+	g_atomic_int_set(&branch->active, 1);
+	g_mutex_unlock(&hub->branch_mutex);
+
 	blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' attached directly to hub_tee (single pipeline, shared clock)",
 		branch->name);
-	update_active_destinations(hub, 1);
 	gst_master_pipeline_request_keyframe(hub);
 	return branch;
 }

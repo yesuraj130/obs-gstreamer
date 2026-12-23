@@ -141,8 +141,8 @@ bool obs_module_load(void)
 void obs_module_unload(void)
 {
 	blog(LOG_INFO, "[obs-gstreamer] Unloading plugin...");
-	gst_render_hub_shutdown();
 	gstreamer_dock_unregister();
+	gst_render_hub_shutdown();
 	gstreamer_encoder_callback_unregister();
 	gstreamer_output_callback_unregister();
 	gstreamer_filter_callback_unregister();

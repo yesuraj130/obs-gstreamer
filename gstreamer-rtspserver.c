@@ -49,6 +49,7 @@ GType hub_rtsp_media_get_type(void);
 
 G_DEFINE_TYPE(HubRTSPMedia, hub_rtsp_media, GST_TYPE_RTSP_MEDIA)
 
+static GMutex g_rtsp_ctx_mutex;
 static GMainContext *g_rtsp_context = NULL;
 
 static gboolean hub_rtsp_media_error_unprepare_idle(gpointer user_data)
@@ -79,13 +80,18 @@ static void hub_rtsp_media_error_cb(gst_master_branch_t *branch, const char *err
 	if (to_drop)
 		gst_master_pipeline_detach_branch(NULL, to_drop);
 
-	if (g_rtsp_context) {
+	g_mutex_lock(&g_rtsp_ctx_mutex);
+	GMainContext *ctx = g_rtsp_context ? g_main_context_ref(g_rtsp_context) : NULL;
+	g_mutex_unlock(&g_rtsp_ctx_mutex);
+
+	if (ctx) {
 		g_main_context_invoke_full(
-			g_rtsp_context,
+			ctx,
 			G_PRIORITY_DEFAULT,
 			hub_rtsp_media_error_unprepare_idle,
 			g_object_ref(self),
 			g_object_unref);
+		g_main_context_unref(ctx);
 	}
 }
 
@@ -173,6 +179,13 @@ static void hub_rtsp_media_finalize(GObject *object)
 	G_OBJECT_CLASS(hub_rtsp_media_parent_class)->finalize(object);
 }
 
+static gboolean hub_rtsp_media_suspend(GstRTSPMedia *media)
+{
+	UNUSED_PARAMETER(media);
+	/* Never let gst-rtsp-server suspend/pause the shared master hub pipeline */
+	return TRUE;
+}
+
 static void hub_rtsp_media_class_init(HubRTSPMediaClass *klass)
 {
 	GObjectClass *gobject_class = G_OBJECT_CLASS(klass);
@@ -180,6 +193,7 @@ static void hub_rtsp_media_class_init(HubRTSPMediaClass *klass)
 
 	gobject_class->finalize = hub_rtsp_media_finalize;
 	media_class->create_rtpbin = hub_rtsp_media_create_rtpbin;
+	media_class->suspend = hub_rtsp_media_suspend;
 	media_class->unprepare = hub_rtsp_media_unprepare;
 }
 
@@ -616,11 +630,13 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 
 	g_mutex_lock(&g_hub_mutex);
 
+	g_mutex_lock(&g_rtsp_ctx_mutex);
 	if (!g_rtsp_context) {
 		g_rtsp_context = g_main_context_new();
 		g_rtsp_loop = g_main_loop_new(g_rtsp_context, FALSE);
 		g_rtsp_thread = g_thread_new("gst_hub_rtsp_loop", (GThreadFunc)g_main_loop_run, g_rtsp_loop);
 	}
+	g_mutex_unlock(&g_rtsp_ctx_mutex);
 
 	const char *requested_service = "8554";
 	char service_buf[64] = {0};
@@ -1102,12 +1118,28 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
-	branch->master_branch = master_branch;
+	/* Keep socket listening while keeping the master encoder paused until a TCP client connects;
+	 * deactivate before publishing branch->master_branch so early connects cannot be overwritten. */
+	gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
+
 	gst_master_pipeline_set_branch_error_cb(
 		pipeline, master_branch, hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
 
-	/* Keep socket listening while keeping the master encoder paused until a TCP client connects */
-	gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
+	g_mutex_lock(&branch->lock);
+	branch->master_branch = master_branch;
+	bool has_clients = (branch->client_count > 0);
+	g_mutex_unlock(&branch->lock);
+
+	if (has_clients) {
+		gst_master_pipeline_set_branch_active(pipeline, master_branch, true);
+		gst_master_pipeline_request_keyframe(pipeline);
+		/* Re-check in case the last early client disconnected right before activation */
+		g_mutex_lock(&branch->lock);
+		bool now_idle = (branch->client_count == 0 && branch->master_branch == master_branch);
+		g_mutex_unlock(&branch->lock);
+		if (now_idle)
+			gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
+	}
 
 	branch->next = g_branches;
 	g_branches = branch;
@@ -1399,9 +1431,12 @@ void gst_render_hub_shutdown(void)
 		g_main_loop_unref(g_rtsp_loop);
 		g_rtsp_loop = NULL;
 	}
-	if (g_rtsp_context) {
-		g_main_context_unref(g_rtsp_context);
-		g_rtsp_context = NULL;
+	g_mutex_lock(&g_rtsp_ctx_mutex);
+	GMainContext *ctx_to_unref = g_rtsp_context;
+	g_rtsp_context = NULL;
+	g_mutex_unlock(&g_rtsp_ctx_mutex);
+	if (ctx_to_unref) {
+		g_main_context_unref(ctx_to_unref);
 	}
 	g_mutex_unlock(&g_hub_mutex);
 }
