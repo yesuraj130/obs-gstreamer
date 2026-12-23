@@ -1209,6 +1209,10 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 	if (!hub)
 		return 0;
 
+	GstState cur_state = GST_STATE_NULL;
+	if (hub->pipe)
+		gst_element_get_state(hub->pipe, &cur_state, NULL, 0);
+
 	GstClockTime running = hub->pipe
 		? gst_element_get_current_running_time(hub->pipe)
 		: GST_CLOCK_TIME_NONE;
@@ -1220,10 +1224,18 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 
 	if (!hub->has_first_pts)
 	{
-		hub->has_first_pts = true;
-		hub->first_obs_pts = raw_obs_pts;
-		hub->gst_base_running_time = running;
-		out_pts = running;
+		/* Avoid anchoring to a stale base_time while PAUSED->PLAYING is still completing asynchronously */
+		if (cur_state == GST_STATE_PLAYING)
+		{
+			hub->has_first_pts = true;
+			hub->first_obs_pts = raw_obs_pts;
+			hub->gst_base_running_time = running;
+			out_pts = running;
+		}
+		else
+		{
+			out_pts = hub->last_pts ? (hub->last_pts + duration) : running;
+		}
 	}
 	else if (raw_obs_pts > 0 && raw_obs_pts >= hub->first_obs_pts)
 	{
@@ -1769,6 +1781,7 @@ static bool push_gl_texture(gst_master_pipeline_t *hub, gs_texture_t *texture, u
 void gst_master_pipeline_push_texture(gst_master_pipeline_t *hub, void *gpu_handle, uint64_t pts)
 {
 	if (!hub || !gpu_handle || g_atomic_int_get(&hub->active_destinations) <= 0 || !hub->appsrc) return;
+	if (g_atomic_int_get(&hub->pipeline_failed)) return;
 
 	gs_texture_t *tex = (gs_texture_t *)gpu_handle;
 #if HAVE_GST_D3D11
@@ -2130,6 +2143,54 @@ bool gst_master_pipeline_has_errorignore(void)
 	return available != FALSE;
 }
 
+static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *branch_bin, bool already_in_pipe)
+{
+	g_mutex_lock(&hub->branch_mutex);
+	bool removed = hub->branches ? g_ptr_array_remove_fast(hub->branches, branch) : false;
+	bool was_detaching = branch->detaching;
+	branch->detaching = true;
+
+	GstPad *tee_pad = NULL;
+	GstPad *sink_pad = NULL;
+	GstElement *bin = NULL;
+	gulong keyframe_probe_id = 0;
+	if (!was_detaching)
+	{
+		tee_pad = branch->tee_pad;
+		branch->tee_pad = NULL;
+		sink_pad = branch->sink_pad;
+		branch->sink_pad = NULL;
+		bin = branch->bin;
+		branch->bin = NULL;
+		keyframe_probe_id = branch->keyframe_probe_id;
+		branch->keyframe_probe_id = 0;
+	}
+	g_mutex_unlock(&hub->branch_mutex);
+
+	if (keyframe_probe_id && sink_pad)
+		gst_pad_remove_probe(sink_pad, keyframe_probe_id);
+	if (tee_pad)
+	{
+		if (sink_pad && gst_pad_is_linked(tee_pad))
+			gst_pad_unlink(tee_pad, sink_pad);
+		if (hub->tee)
+			gst_element_release_request_pad(hub->tee, tee_pad);
+		gst_object_unref(tee_pad);
+	}
+	if (!already_in_pipe && branch_bin && !was_detaching)
+	{
+		gst_element_set_state(branch_bin, GST_STATE_NULL);
+		if (hub->pipe && GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub->pipe))
+			gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+	}
+	if (sink_pad) gst_object_unref(sink_pad);
+	if (bin) gst_object_unref(bin);
+
+	if (removed)
+		gst_master_branch_unref(branch); /* drop hub ref only if we actually removed it */
+	gst_master_branch_unref(branch); /* drop caller ref */
+}
+
 static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, bool already_in_pipe)
 {
 	if (!hub || !hub->pipe || !hub->tee || !branch_bin || g_atomic_int_get(&hub->destroying))
@@ -2177,23 +2238,7 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	{
 		blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed to sync state with master pipeline; isolating without affecting master",
 			branch->name);
-		g_mutex_lock(&hub->branch_mutex);
-		g_ptr_array_remove_fast(hub->branches, branch);
-		branch->detaching = true;
-		g_mutex_unlock(&hub->branch_mutex);
-
-		if (!already_in_pipe)
-		{
-			gst_element_set_state(branch_bin, GST_STATE_NULL);
-			if (GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub->pipe))
-				gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
-		}
-		gst_object_unref(branch->sink_pad);
-		gst_object_unref(branch->bin);
-		branch->sink_pad = NULL;
-		branch->bin = NULL;
-		gst_master_branch_unref(branch); /* drop hub ref */
-		gst_master_branch_unref(branch); /* drop caller ref */
+		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
 		return NULL;
 	}
 
@@ -2201,23 +2246,7 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	if (!tee_pad)
 	{
 		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to request src pad from hub_tee for branch '%s'", branch->name);
-		g_mutex_lock(&hub->branch_mutex);
-		g_ptr_array_remove_fast(hub->branches, branch);
-		branch->detaching = true;
-		g_mutex_unlock(&hub->branch_mutex);
-
-		if (!already_in_pipe)
-		{
-			gst_element_set_state(branch_bin, GST_STATE_NULL);
-			if (GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub->pipe))
-				gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
-		}
-		gst_object_unref(branch->sink_pad);
-		gst_object_unref(branch->bin);
-		branch->sink_pad = NULL;
-		branch->bin = NULL;
-		gst_master_branch_unref(branch); /* drop hub ref */
-		gst_master_branch_unref(branch); /* drop caller ref */
+		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
 		return NULL;
 	}
 
@@ -2225,7 +2254,7 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	if (wait_for_keyframe)
 	{
 		keyframe_probe_id = gst_pad_add_probe(
-			branch->sink_pad,
+			sink_pad,
 			GST_PAD_PROBE_TYPE_BUFFER,
 			branch_keyframe_gate_probe,
 			branch,
@@ -2233,40 +2262,26 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	}
 
 	g_mutex_lock(&hub->branch_mutex);
+	if (branch->detaching || g_atomic_int_get(&branch->failed))
+	{
+		g_mutex_unlock(&hub->branch_mutex);
+		if (keyframe_probe_id)
+			gst_pad_remove_probe(sink_pad, keyframe_probe_id);
+		gst_element_release_request_pad(hub->tee, tee_pad);
+		gst_object_unref(tee_pad);
+		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+		return NULL;
+	}
 	branch->tee_pad = tee_pad;
 	branch->keyframe_probe_id = keyframe_probe_id;
 	g_mutex_unlock(&hub->branch_mutex);
 
-	GstPadLinkReturn link_ret = gst_pad_link(tee_pad, branch->sink_pad);
+	GstPadLinkReturn link_ret = gst_pad_link(tee_pad, sink_pad);
 	if (link_ret != GST_PAD_LINK_OK || g_atomic_int_get(&branch->failed))
 	{
 		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to link hub_tee -> branch '%s': %s",
 			branch->name, gst_pad_link_get_name(link_ret));
-		g_mutex_lock(&hub->branch_mutex);
-		g_ptr_array_remove_fast(hub->branches, branch);
-		branch->detaching = true;
-		branch->tee_pad = NULL;
-		branch->keyframe_probe_id = 0;
-		g_mutex_unlock(&hub->branch_mutex);
-
-		if (keyframe_probe_id)
-			gst_pad_remove_probe(branch->sink_pad, keyframe_probe_id);
-		if (gst_pad_is_linked(tee_pad))
-			gst_pad_unlink(tee_pad, branch->sink_pad);
-		gst_element_release_request_pad(hub->tee, tee_pad);
-		gst_object_unref(tee_pad);
-		if (!already_in_pipe)
-		{
-			gst_element_set_state(branch_bin, GST_STATE_NULL);
-			if (GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub->pipe))
-				gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
-		}
-		gst_object_unref(branch->sink_pad);
-		gst_object_unref(branch->bin);
-		branch->sink_pad = NULL;
-		branch->bin = NULL;
-		gst_master_branch_unref(branch); /* drop hub ref */
-		gst_master_branch_unref(branch); /* drop caller ref */
+		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
 		return NULL;
 	}
 

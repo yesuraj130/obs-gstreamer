@@ -816,14 +816,14 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 	gchar *bin_name = g_strdup_printf("hub_custom_bin_%d", g_atomic_int_add(&g_hub_branch_bin_seq, 1) + 1);
 	gst_element_set_name(bin, bin_name);
 	g_free(bin_name);
+	gst_object_ref_sink(bin);
 
 	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch(
 		pipeline, bin, name ? name : "Custom Pipeline", true);
+	gst_object_unref(bin);
 	if (!master_branch) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach custom branch '%s' to hub_tee",
 			name ? name : "Custom");
-		gst_object_ref_sink(bin);
-		gst_object_unref(bin);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
@@ -1075,8 +1075,11 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	g_signal_connect_data(tcp_sink, "client-removed", G_CALLBACK(tcp_client_removed_cb),
 		hub_branch_ref(branch), hub_branch_closure_unref, 0);
 
+	gst_object_ref_sink(bin);
+
 	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch(
 		pipeline, bin, branch->name, true);
+	gst_object_unref(bin);
 	if (!master_branch) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server branch '%s' failed to attach to hub_tee",
 			branch->name);
@@ -1094,8 +1097,6 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 		g_signal_handlers_disconnect_by_data(branch->tcp_sink, branch);
 		gst_object_unref(branch->tcp_sink);
 		gst_object_unref(branch->tcp_in_q);
-		gst_object_ref_sink(bin);
-		gst_object_unref(bin);
 		hub_branch_unref(branch);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);

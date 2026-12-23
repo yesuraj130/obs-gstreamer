@@ -159,6 +159,9 @@ struct gstreamer_webrtc {
 	GMutex branch_lifecycle_mutex;
 	GMutex sessions_lock;
 	GMutex source_lock;
+	GMutex teardown_mutex;
+	GCond teardown_cond;
+	gint pending_teardowns;
 	GHashTable *sessions;
 	guint session_counter;
 	guint bus_watch_id;
@@ -182,6 +185,8 @@ static void gstreamer_webrtc_unref(gpointer data)
 	g_mutex_clear(&webrtc->sessions_lock);
 	g_mutex_clear(&webrtc->source_lock);
 	g_mutex_clear(&webrtc->branch_lifecycle_mutex);
+	g_cond_clear(&webrtc->teardown_cond);
+	g_mutex_clear(&webrtc->teardown_mutex);
 	g_free(webrtc->name);
 	g_free(webrtc->stun_server);
 	g_free(webrtc->turn_server);
@@ -746,6 +751,7 @@ static GstPadProbeReturn viewer_unlink_idle_probe(GstPad *pad, GstPadProbeInfo *
 }
 
 struct cleanup_elements_ctx {
+	struct gstreamer_webrtc *owner;
 	GstElement *pipe;
 	GstElement *tee;
 	GstPad *tee_pad;
@@ -843,6 +849,15 @@ static gpointer cleanup_elements_thread(gpointer data)
 		gst_object_unref(c->tee);
 	if (c->pipe)
 		gst_object_unref(c->pipe);
+	if (c->owner) {
+		g_mutex_lock(&c->owner->teardown_mutex);
+		if (c->owner->pending_teardowns > 0)
+			c->owner->pending_teardowns--;
+		if (c->owner->pending_teardowns == 0)
+			g_cond_broadcast(&c->owner->teardown_cond);
+		g_mutex_unlock(&c->owner->teardown_mutex);
+		gstreamer_webrtc_unref(c->owner);
+	}
 	g_free(c);
 	return NULL;
 }
@@ -869,6 +884,7 @@ static void remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_s
 	// 3. Hand off idle-probe unlink, pad release, bin removal, and NULL transition to helper thread
 	// so neither sessions_lock nor the HTTP/GLib main loop ever blocks.
 	struct cleanup_elements_ctx *c = g_new0(struct cleanup_elements_ctx, 1);
+	c->owner = gstreamer_webrtc_ref(webrtc);
 	if (webrtc->pipe)
 		c->pipe = gst_object_ref(webrtc->pipe);
 	if (webrtc->tee)
@@ -883,6 +899,10 @@ static void remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_s
 	session->errorignore = NULL;
 	c->webrtcbin = session->webrtcbin;
 	session->webrtcbin = NULL;
+
+	g_mutex_lock(&webrtc->teardown_mutex);
+	webrtc->pending_teardowns++;
+	g_mutex_unlock(&webrtc->teardown_mutex);
 
 	GThread *t = g_thread_new("webrtc-teardown", cleanup_elements_thread, c);
 	if (t)
@@ -1612,11 +1632,22 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 		gst_master_branch_t *new_branch = gst_master_pipeline_attach_branch(
 			master_pipe, webrtc->pipe, webrtc->name ? webrtc->name : "WebRTC", true);
 		g_mutex_lock(&webrtc->sessions_lock);
-		if (!new_branch || !webrtc->active || g_hash_table_size(webrtc->sessions) == 0 || webrtc->master_branch != NULL) {
+		if (!new_branch) {
+			g_hash_table_steal(webrtc->sessions, session->id);
 			g_mutex_unlock(&webrtc->sessions_lock);
-			if (new_branch) {
-				gst_master_pipeline_detach_branch(master_pipe, new_branch);
-			}
+			g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
+			blog(LOG_ERROR, "[obs-gstreamer-webrtc] WHEP POST %s: failed to attach branch to master hub_tee -> 500",
+				session->id);
+			if (session->webrtcbin)
+				g_signal_handlers_disconnect_by_data(session->webrtcbin, webrtc);
+			gst_webrtc_session_description_free(offer);
+			discard_unregistered_session(webrtc, session);
+			soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
+			return;
+		}
+		if (!webrtc->active || g_hash_table_size(webrtc->sessions) == 0 || webrtc->master_branch != NULL) {
+			g_mutex_unlock(&webrtc->sessions_lock);
+			gst_master_pipeline_detach_branch(master_pipe, new_branch);
 		} else {
 			webrtc->master_branch = new_branch;
 			g_mutex_unlock(&webrtc->sessions_lock);
@@ -1926,6 +1957,8 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 	webrtc->active = true;
 	webrtc->sessions = g_hash_table_new(g_str_hash, g_str_equal);
 	g_mutex_init(&webrtc->branch_lifecycle_mutex);
+	g_mutex_init(&webrtc->teardown_mutex);
+	g_cond_init(&webrtc->teardown_cond);
 	g_mutex_init(&webrtc->sessions_lock);
 	g_mutex_init(&webrtc->source_lock);
 
@@ -2060,6 +2093,8 @@ struct gstreamer_webrtc *gstreamer_webrtc_create(obs_output_t *output, obs_data_
 	webrtc->owns_pipeline = true;
 	webrtc->sessions = g_hash_table_new(g_str_hash, g_str_equal);
 	g_mutex_init(&webrtc->branch_lifecycle_mutex);
+	g_mutex_init(&webrtc->teardown_mutex);
+	g_cond_init(&webrtc->teardown_cond);
 	g_mutex_init(&webrtc->sessions_lock);
 	g_mutex_init(&webrtc->source_lock);
 
@@ -2219,6 +2254,13 @@ void gstreamer_webrtc_destroy(struct gstreamer_webrtc *webrtc)
 		remove_session_locked(webrtc, value);
 	}
 	g_mutex_unlock(&webrtc->sessions_lock);
+
+	/* Wait for any in-flight viewer teardown threads before clearing pipe/tee references */
+	g_mutex_lock(&webrtc->teardown_mutex);
+	while (webrtc->pending_teardowns > 0)
+		g_cond_wait(&webrtc->teardown_cond, &webrtc->teardown_mutex);
+	g_mutex_unlock(&webrtc->teardown_mutex);
+
 	g_clear_object(&webrtc->server);
 
 	if (webrtc->loop) {
