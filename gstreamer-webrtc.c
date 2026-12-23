@@ -2069,7 +2069,7 @@ static void static_file_handler(SoupServer *server, SoupServerMessage *msg, cons
 	GHashTable *query, gpointer user_data)
 {
 	struct gstreamer_webrtc *webrtc = user_data;
-	blog(LOG_DEBUG, "[obs-gstreamer] HTTP %s %s", soup_server_message_get_method(msg), path);
+	blog(LOG_INFO, "[obs-gstreamer-webrtc] HTTP %s %s", soup_server_message_get_method(msg), path);
 
 	const char *method = soup_server_message_get_method(msg);
 	if (g_strcmp0(method, "GET") != 0 && g_strcmp0(method, "HEAD") != 0) {

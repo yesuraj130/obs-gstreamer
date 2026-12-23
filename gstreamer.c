@@ -67,9 +67,61 @@ static inline void gstreamer_dock_register(void)
 static inline void gstreamer_dock_unregister(void) {}
 #endif
 
+static GLogFunc g_prev_glib_log_handler = NULL;
+static GPrintFunc g_prev_glib_printerr_handler = NULL;
+static GPrivate g_glib_log_guard = G_PRIVATE_INIT(NULL);
+
+static void obs_gst_glib_log_handler(const gchar *log_domain,
+				     GLogLevelFlags log_level,
+				     const gchar *message,
+				     gpointer user_data)
+{
+	if (!g_private_get(&g_glib_log_guard)) {
+		GLogLevelFlags level = log_level & G_LOG_LEVEL_MASK;
+		if (level == G_LOG_LEVEL_ERROR ||
+		    level == G_LOG_LEVEL_CRITICAL ||
+		    level == G_LOG_LEVEL_WARNING) {
+			int obs_level = (level == G_LOG_LEVEL_WARNING) ? LOG_WARNING : LOG_ERROR;
+			const char *tag = (level == G_LOG_LEVEL_ERROR) ? "ERROR" :
+					  (level == G_LOG_LEVEL_CRITICAL) ? "CRITICAL" : "WARNING";
+			g_private_set(&g_glib_log_guard, GINT_TO_POINTER(1));
+			blog(obs_level, "[obs-gstreamer][glib-%s] %s: %s",
+			     tag,
+			     log_domain ? log_domain : "(null)",
+			     message ? message : "(null)");
+			g_private_set(&g_glib_log_guard, NULL);
+		}
+	}
+
+	if (g_prev_glib_log_handler)
+		g_prev_glib_log_handler(log_domain, log_level, message, user_data);
+	else
+		g_log_default_handler(log_domain, log_level, message, user_data);
+}
+
+static void obs_gst_glib_printerr_handler(const gchar *string)
+{
+	if (!g_private_get(&g_glib_log_guard) && string && string[0]) {
+		g_private_set(&g_glib_log_guard, GINT_TO_POINTER(1));
+		blog(LOG_WARNING, "[obs-gstreamer][glib-stderr] %s", string);
+		g_private_set(&g_glib_log_guard, NULL);
+	}
+
+	if (g_prev_glib_printerr_handler)
+		g_prev_glib_printerr_handler(string);
+}
+
 bool obs_module_load(void)
 {
 	obs_gstreamer_log_build_info();
+
+	GLogFunc prev_log = g_log_set_default_handler(obs_gst_glib_log_handler, NULL);
+	if (prev_log != obs_gst_glib_log_handler)
+		g_prev_glib_log_handler = prev_log;
+
+	GPrintFunc prev_printerr = g_set_printerr_handler(obs_gst_glib_printerr_handler);
+	if (prev_printerr != obs_gst_glib_printerr_handler)
+		g_prev_glib_printerr_handler = prev_printerr;
 
 	gst_init(NULL, NULL);
 	blog(LOG_INFO, "[obs-gstreamer] GStreamer version: compiled with %d.%d.%d, runtime: %s",
@@ -146,5 +198,11 @@ void obs_module_unload(void)
 	gstreamer_encoder_callback_unregister();
 	gstreamer_output_callback_unregister();
 	gstreamer_filter_callback_unregister();
+	g_set_printerr_handler(g_prev_glib_printerr_handler);
+	g_prev_glib_printerr_handler = NULL;
+	g_log_set_default_handler(
+		g_prev_glib_log_handler ? g_prev_glib_log_handler : g_log_default_handler,
+		NULL);
+	g_prev_glib_log_handler = NULL;
 	blog(LOG_INFO, "[obs-gstreamer] Plugin unloaded successfully");
 }

@@ -2546,6 +2546,8 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	g_ptr_array_add(hub->branches, branch);
 	g_mutex_unlock(&hub->branch_mutex);
 
+	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: syncing state for branch '%s' (already_in_pipe=%d)",
+		branch->name, already_in_pipe ? 1 : 0);
 	if (!gst_element_sync_state_with_parent(branch_bin) || g_atomic_int_get(&branch->failed))
 	{
 		blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed to sync state with master pipeline; isolating without affecting master",
@@ -2556,6 +2558,8 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
 		return NULL;
 	}
+	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: synced state for branch '%s'; requesting tee pad",
+		branch->name);
 
 	GstPad *tee_pad = gst_element_request_pad_simple(tee_ref, "src_%u");
 	if (!tee_pad)
@@ -2599,6 +2603,7 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	branch->keyframe_probe_id = keyframe_probe_id;
 	g_mutex_unlock(&hub->branch_mutex);
 
+	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: linking hub_tee -> branch '%s'", branch->name);
 	GstPadLinkReturn link_ret = gst_pad_link(tee_pad_ref, sink_pad);
 	gst_object_unref(tee_pad_ref);
 	gst_object_unref(sink_pad);
@@ -2622,6 +2627,7 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	}
 
 	/* Increment active_destinations before flipping branch->active=1 so a racing detach never undercounts */
+	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: activating destination for branch '%s'", branch->name);
 	update_active_destinations(hub, 1);
 
 	g_mutex_lock(&hub->branch_mutex);
