@@ -37,6 +37,9 @@ typedef struct _HubRTSPMedia {
 	GstElement *branch_bin;
 	GstElement *rtpbin;
 	char *branch_name;
+	GSource *activate_source;
+	bool prepare_pending;
+	bool activated;
 	bool cleaned_up;
 } HubRTSPMedia;
 
@@ -145,29 +148,76 @@ static GstElement *hub_rtsp_media_create_rtpbin(GstRTSPMedia *media)
 	return rtpbin;
 }
 
+static void hub_rtsp_media_activate_once(HubRTSPMedia *self, const char *reason)
+{
+	if (!self) return;
+
+	g_mutex_lock(&self->lock);
+	if (self->cleaned_up || self->activated || !self->hub || !self->master_branch) {
+		g_mutex_unlock(&self->lock);
+		return;
+	}
+	self->activated = true;
+	self->prepare_pending = false;
+	GSource *src = self->activate_source;
+	self->activate_source = NULL;
+	gst_master_pipeline_t *hub = gst_master_pipeline_ref(self->hub);
+	gst_master_branch_t *branch = gst_master_branch_ref(self->master_branch);
+	char *bname = bstrdup(self->branch_name ? self->branch_name : "RTSP");
+	g_mutex_unlock(&self->lock);
+
+	if (src) {
+		g_source_destroy(src);
+		g_source_unref(src);
+	}
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_activate_once (%s, branch='%s'): activating destination on hub_tee",
+		reason ? reason : "unknown",
+		bname ? bname : "RTSP");
+	gst_master_pipeline_set_branch_active(hub, branch, true);
+	gst_master_pipeline_request_keyframe(hub);
+
+	bfree(bname);
+	gst_master_branch_unref(branch);
+	gst_master_pipeline_unref(hub);
+}
+
+static gboolean hub_rtsp_media_activate_idle_cb(gpointer user_data)
+{
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(user_data);
+	hub_rtsp_media_activate_once(self, "state_changed");
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean hub_rtsp_media_activate_timer_cb(gpointer user_data)
+{
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(user_data);
+	GSource *cur = g_main_current_source();
+	GSource *to_unref = NULL;
+
+	g_mutex_lock(&self->lock);
+	if (self->activate_source && self->activate_source == cur) {
+		to_unref = self->activate_source;
+		self->activate_source = NULL;
+	}
+	g_mutex_unlock(&self->lock);
+
+	if (to_unref)
+		g_source_unref(to_unref);
+
+	hub_rtsp_media_activate_once(self, "prepare_timer");
+	return G_SOURCE_REMOVE;
+}
+
 static void hub_rtsp_media_prepared_cb(GstRTSPMedia *media, gpointer user_data)
 {
 	UNUSED_PARAMETER(user_data);
 	if (!media || !HUB_IS_RTSP_MEDIA(media))
 		return;
 	HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
-
-	g_mutex_lock(&self->lock);
-	bool can_activate = (!self->cleaned_up && self->hub && self->master_branch);
-	gst_master_pipeline_t *hub = can_activate ? gst_master_pipeline_ref(self->hub) : NULL;
-	gst_master_branch_t *branch = can_activate ? gst_master_branch_ref(self->master_branch) : NULL;
-	char *bname = bstrdup(self->branch_name ? self->branch_name : "RTSP");
-	g_mutex_unlock(&self->lock);
-
-	if (hub && branch) {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP media prepared (branch='%s'): activating destination on hub_tee",
-			bname ? bname : "RTSP");
-		gst_master_pipeline_set_branch_active(hub, branch, true);
-		gst_master_pipeline_request_keyframe(hub);
-	}
-	bfree(bname);
-	if (branch) gst_master_branch_unref(branch);
-	if (hub) gst_master_pipeline_unref(hub);
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP media prepared (branch='%s')",
+		self->branch_name ? self->branch_name : "RTSP");
+	hub_rtsp_media_activate_once(self, "prepared");
 }
 
 static gst_master_pipeline_t *hub_rtsp_media_cleanup_branch(HubRTSPMedia *self, GstRTSPMedia *media, bool swap_dummy_pipeline, const char *reason)
@@ -175,8 +225,15 @@ static gst_master_pipeline_t *hub_rtsp_media_cleanup_branch(HubRTSPMedia *self, 
 	if (!self) return NULL;
 
 	g_mutex_lock(&self->lock);
+	self->prepare_pending = false;
+	GSource *src = self->activate_source;
+	self->activate_source = NULL;
 	if (self->cleaned_up && !self->master_branch && !self->rtpbin && !self->branch_bin && !self->hub) {
 		g_mutex_unlock(&self->lock);
+		if (src) {
+			g_source_destroy(src);
+			g_source_unref(src);
+		}
 		return NULL;
 	}
 	self->cleaned_up = true;
@@ -188,48 +245,70 @@ static gst_master_pipeline_t *hub_rtsp_media_cleanup_branch(HubRTSPMedia *self, 
 	self->rtpbin = NULL;
 	GstElement *branch_bin = self->branch_bin;
 	self->branch_bin = NULL;
+	char *bname = bstrdup(self->branch_name ? self->branch_name : "RTSP");
 	g_mutex_unlock(&self->lock);
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch (%s, branch='%s', had_branch=%d, had_rtpbin=%d, had_bin=%d)",
+	if (src) {
+		g_source_destroy(src);
+		g_source_unref(src);
+	}
+
+	if (media)
+		gst_object_ref(media);
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: enter (%s, branch='%s', had_branch=%d, had_rtpbin=%d, had_bin=%d, swap_dummy=%d)",
 		reason ? reason : "unknown",
-		self->branch_name ? self->branch_name : "RTSP",
+		bname ? bname : "RTSP",
 		branch ? 1 : 0,
 		rtpbin ? 1 : 0,
-		branch_bin ? 1 : 0);
+		branch_bin ? 1 : 0,
+		swap_dummy_pipeline ? 1 : 0);
 
 	GstElement *hub_pipe = hub ? gst_master_pipeline_ref_pipe(hub) : NULL;
 
-	/* Detach only this RTSP mount's branch bin from hub_tee */
-	if (branch)
+	/* 1. Detach only this RTSP mount's branch bin from hub_tee */
+	if (branch) {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: detaching branch '%s'", bname ? bname : "RTSP");
 		gst_master_pipeline_detach_branch(hub, branch);
+	}
 
-	/* Ensure branch_bin is detached from hub_pipe before dummy pipeline swap */
+	/* 2. Ensure branch_bin is detached from hub_pipe before any dummy pipeline swap */
 	if (hub_pipe && branch_bin) {
 		GstObject *parent = gst_object_get_parent(GST_OBJECT(branch_bin));
 		if (parent == GST_OBJECT(hub_pipe)) {
+			blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: removing branch_bin from hub_pipe ('%s')", bname ? bname : "RTSP");
 			gst_element_set_state(branch_bin, GST_STATE_NULL);
 			gst_bin_remove(GST_BIN(hub_pipe), branch_bin);
 		}
 		if (parent) gst_object_unref(parent);
 	}
 
-	/* Leave every GstRTSPStream cleanly from hub->pipe so no elements remain orphaned */
-	if (media && hub_pipe && rtpbin) {
+	/* 3. Leave GstRTSPStreams ONLY when outside the "unprepared" signal callback
+	 * (mutating media/streams/pipeline inside finish_unprepare's signal emission crashes). */
+	if (swap_dummy_pipeline && media && hub_pipe && rtpbin) {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: leaving streams from hub_pipe ('%s')", bname ? bname : "RTSP");
 		guint n_streams = gst_rtsp_media_n_streams(media);
 		for (guint i = 0; i < n_streams; i++) {
 			GstRTSPStream *stream = gst_rtsp_media_get_stream(media, i);
 			if (stream)
 				gst_rtsp_stream_leave_bin(stream, GST_BIN(hub_pipe), rtpbin);
 		}
-		gst_element_set_state(rtpbin, GST_STATE_NULL);
+	}
+
+	/* 4. Remove rtpbin from hub_pipe if it is still parented there */
+	if (hub_pipe && rtpbin) {
 		GstObject *rtp_parent = gst_object_get_parent(GST_OBJECT(rtpbin));
-		if (rtp_parent == GST_OBJECT(hub_pipe))
+		if (rtp_parent == GST_OBJECT(hub_pipe)) {
+			blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: removing rtpbin from hub_pipe ('%s')", bname ? bname : "RTSP");
+			gst_element_set_state(rtpbin, GST_STATE_NULL);
 			gst_bin_remove(GST_BIN(hub_pipe), rtpbin);
+		}
 		if (rtp_parent) gst_object_unref(rtp_parent);
 	}
 
-	/* Swap media onto a dummy pipeline so gst-rtsp-server never sets hub->pipe to NULL */
+	/* 5. Swap media onto a dummy pipeline so gst-rtsp-server never sets hub->pipe to NULL */
 	if (swap_dummy_pipeline && media) {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: swapping media onto dummy pipeline ('%s')", bname ? bname : "RTSP");
 		GstPipeline *dummy = GST_PIPELINE(gst_pipeline_new("hub-rtsp-dummy"));
 		if (dummy) {
 			gst_rtsp_media_take_pipeline(media, dummy);
@@ -243,11 +322,79 @@ static gst_master_pipeline_t *hub_rtsp_media_cleanup_branch(HubRTSPMedia *self, 
 		}
 	}
 
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: exit (%s, branch='%s')",
+		reason ? reason : "unknown", bname ? bname : "RTSP");
+
+	bfree(bname);
+	if (media) gst_object_unref(media);
 	if (hub_pipe) gst_object_unref(hub_pipe);
 	if (rtpbin) gst_object_unref(rtpbin);
 	if (branch_bin) gst_object_unref(branch_bin);
 	/* Return hub ref to caller (may call gst_master_pipeline_ensure_paused before unref) */
 	return hub;
+}
+
+static gboolean hub_rtsp_media_prepare(GstRTSPMedia *media, GstRTSPThread *thread)
+{
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
+
+	g_mutex_lock(&self->lock);
+	gst_master_pipeline_t *hub = self->hub ? gst_master_pipeline_ref(self->hub) : NULL;
+	char *bname = bstrdup(self->branch_name ? self->branch_name : "RTSP");
+	self->prepare_pending = true;
+	self->activated = false;
+	g_mutex_unlock(&self->lock);
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_prepare: enter (branch='%s')",
+		bname ? bname : "RTSP");
+
+	if (hub)
+		gst_master_pipeline_ensure_paused(hub);
+
+	/* Schedule a short fallback timer on g_rtsp_context to activate hub->pipe once
+	 * default_prepare() has joined rtpbin and settled hub->pipe into PAUSED (NO_PREROLL).
+	 * This breaks the Catch-22 where wait_preroll() waits for a keyframe from hub_appsrc. */
+	g_mutex_lock(&g_rtsp_ctx_mutex);
+	GMainContext *ctx = g_rtsp_context ? g_main_context_ref(g_rtsp_context) : NULL;
+	g_mutex_unlock(&g_rtsp_ctx_mutex);
+	if (ctx) {
+		GSource *timer = g_timeout_source_new(50);
+		if (timer) {
+			g_source_set_callback(timer, hub_rtsp_media_activate_timer_cb, g_object_ref(self), g_object_unref);
+			g_mutex_lock(&self->lock);
+			GSource *old_src = self->activate_source;
+			self->activate_source = g_source_ref(timer);
+			g_mutex_unlock(&self->lock);
+			if (old_src) {
+				g_source_destroy(old_src);
+				g_source_unref(old_src);
+			}
+			g_source_attach(timer, ctx);
+			g_source_unref(timer);
+		}
+		g_main_context_unref(ctx);
+	}
+
+	gboolean ret = GST_RTSP_MEDIA_CLASS(hub_rtsp_media_parent_class)->prepare(media, thread);
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_prepare: exit (branch='%s', ret=%d, status=%d)",
+		bname ? bname : "RTSP",
+		(int)ret,
+		(int)gst_rtsp_media_get_status(media));
+
+	if (!ret) {
+		gst_master_pipeline_t *cleanup_hub = hub_rtsp_media_cleanup_branch(self, media, true, "prepare_failed");
+		if (cleanup_hub) {
+			gst_master_pipeline_ensure_paused(cleanup_hub);
+			gst_master_pipeline_unref(cleanup_hub);
+		} else if (hub) {
+			gst_master_pipeline_ensure_paused(hub);
+		}
+	}
+
+	bfree(bname);
+	if (hub) gst_master_pipeline_unref(hub);
+	return ret;
 }
 
 static gboolean hub_rtsp_media_unprepare(GstRTSPMedia *media)
@@ -300,8 +447,40 @@ static gboolean hub_rtsp_media_element_belongs_to(GstObject *src, GstElement *co
 static gboolean hub_rtsp_media_handle_message(GstRTSPMedia *media, GstMessage *message)
 {
 	GstMessageType type = GST_MESSAGE_TYPE(message);
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
+
+	if (type == GST_MESSAGE_STATE_CHANGED) {
+		g_mutex_lock(&self->lock);
+		bool want_activate = (self->prepare_pending && !self->activated && !self->cleaned_up);
+		gst_master_pipeline_t *hub = want_activate && self->hub ? gst_master_pipeline_ref(self->hub) : NULL;
+		g_mutex_unlock(&self->lock);
+
+		if (want_activate && hub) {
+			GstElement *hub_pipe = gst_master_pipeline_ref_pipe(hub);
+			if (hub_pipe && GST_MESSAGE_SRC(message) == GST_OBJECT(hub_pipe)) {
+				GstState old_s = GST_STATE_VOID_PENDING, new_s = GST_STATE_VOID_PENDING, pend_s = GST_STATE_VOID_PENDING;
+				gst_message_parse_state_changed(message, &old_s, &new_s, &pend_s);
+				if (new_s >= GST_STATE_PAUSED) {
+					g_mutex_lock(&g_rtsp_ctx_mutex);
+					GMainContext *ctx = g_rtsp_context ? g_main_context_ref(g_rtsp_context) : NULL;
+					g_mutex_unlock(&g_rtsp_ctx_mutex);
+					if (ctx) {
+						g_main_context_invoke_full(
+							ctx,
+							G_PRIORITY_DEFAULT,
+							hub_rtsp_media_activate_idle_cb,
+							g_object_ref(self),
+							g_object_unref);
+						g_main_context_unref(ctx);
+					}
+				}
+			}
+			if (hub_pipe) gst_object_unref(hub_pipe);
+		}
+		if (hub) gst_master_pipeline_unref(hub);
+	}
+
 	if (type == GST_MESSAGE_ERROR || type == GST_MESSAGE_WARNING || type == GST_MESSAGE_EOS) {
-		HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
 		g_mutex_lock(&self->lock);
 		GstElement *branch_bin = self->branch_bin ? gst_object_ref(self->branch_bin) : NULL;
 		GstElement *rtpbin = self->rtpbin ? gst_object_ref(self->rtpbin) : NULL;
@@ -339,6 +518,7 @@ static void hub_rtsp_media_class_init(HubRTSPMediaClass *klass)
 	gobject_class->finalize = hub_rtsp_media_finalize;
 	media_class->create_rtpbin = hub_rtsp_media_create_rtpbin;
 	media_class->handle_message = hub_rtsp_media_handle_message;
+	media_class->prepare = hub_rtsp_media_prepare;
 	media_class->suspend = hub_rtsp_media_suspend;
 	media_class->unprepare = hub_rtsp_media_unprepare;
 }
@@ -519,8 +699,7 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 	gst_rtsp_media_set_reusable(media, FALSE);
 	gst_rtsp_media_set_suspend_mode(media, GST_RTSP_SUSPEND_MODE_NONE);
 
-	/* Check whether branch_bin is already parented to hub->pipe (gst_rtsp_media_take_pipeline
-	 * may defer gst_bin_add until prepare on some gst-rtsp-server builds). */
+	/* Check whether branch_bin is already parented to hub->pipe */
 	GstElement *hub_pipe = gst_master_pipeline_ref_pipe(hub);
 	GstObject *bin_parent = (hub_pipe && branch_bin) ? gst_object_get_parent(GST_OBJECT(branch_bin)) : NULL;
 	gboolean already_in_pipe = (hub_pipe && bin_parent == GST_OBJECT(hub_pipe));
@@ -577,7 +756,6 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 		gst_object_unref(rtpbin_ref);
 	}
 
-	/* Activate master encoder only after gst-rtsp-server finishes preparing this media */
 	g_signal_connect(media, "prepared", G_CALLBACK(hub_rtsp_media_prepared_cb), NULL);
 	if (gst_rtsp_media_get_status(media) == GST_RTSP_MEDIA_STATUS_PREPARED)
 		hub_rtsp_media_prepared_cb(media, NULL);
@@ -1610,16 +1788,18 @@ static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
 	g_mutex_unlock(&branch->lock);
 
 	/* If gst-rtsp-server bypassed hub_rtsp_media_unprepare() (e.g. prepare timeout),
-	 * detach the leaked branch/rtpbin cleanly and recover hub->pipe from NULL/READY. */
+	 * detach the leaked branch/rtpbin from hub_tee and recover hub->pipe from NULL/READY.
+	 * Pass media=NULL and swap_dummy_pipeline=false: mutating media/streams/pipeline
+	 * synchronously inside the "unprepared" signal emission crashes in gobject/gstreamer. */
 	if (media && HUB_IS_RTSP_MEDIA(media)) {
 		HubRTSPMedia *hub_media = HUB_RTSP_MEDIA(media);
 		g_mutex_lock(&hub_media->lock);
 		bool needs_cleanup = !hub_media->cleaned_up;
 		g_mutex_unlock(&hub_media->lock);
 		if (needs_cleanup) {
-			blog(LOG_WARNING, "[obs-gstreamer-rtspserver] hub_rtsp_media_unprepare was bypassed on %s%s; cleaning up leaked branch and checking hub->pipe state",
+			blog(LOG_WARNING, "[obs-gstreamer-rtspserver] hub_rtsp_media_unprepare was bypassed on %s%s; detaching branch and recovering hub->pipe",
 				branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "");
-			gst_master_pipeline_t *hub = hub_rtsp_media_cleanup_branch(hub_media, media, true, "media_unprepared_cb");
+			gst_master_pipeline_t *hub = hub_rtsp_media_cleanup_branch(hub_media, NULL, false, "media_unprepared_cb");
 			if (hub) {
 				gst_master_pipeline_ensure_paused(hub);
 				gst_master_pipeline_unref(hub);
