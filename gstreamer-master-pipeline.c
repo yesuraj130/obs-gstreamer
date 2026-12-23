@@ -459,6 +459,86 @@ static gchar *build_encoder_element_str(const char *enc_name, int gop_size, int 
 	return g_string_free(str, FALSE);
 }
 
+struct branch_error_task
+{
+	gst_master_pipeline_t *hub;
+	gst_master_branch_t *branch;
+	char *error_msg;
+};
+
+static gst_master_branch_t *find_owning_branch_locked(gst_master_pipeline_t *hub, GstObject *src)
+{
+	if (!hub || !hub->branches || !src)
+		return NULL;
+
+	GstObject *cur = gst_object_ref(src);
+	gst_master_branch_t *found = NULL;
+
+	while (cur)
+	{
+		for (guint i = 0; i < hub->branches->len; i++)
+		{
+			gst_master_branch_t *b = g_ptr_array_index(hub->branches, i);
+			if (b && b->bin && GST_OBJECT(b->bin) == cur)
+			{
+				found = b;
+				break;
+			}
+		}
+		if (found || (hub->pipe && cur == GST_OBJECT(hub->pipe)))
+			break;
+		GstObject *parent = gst_object_get_parent(cur);
+		gst_object_unref(cur);
+		cur = parent;
+	}
+
+	if (cur)
+		gst_object_unref(cur);
+	return found;
+}
+
+static gpointer branch_error_detach_thread(gpointer data)
+{
+	struct branch_error_task *task = (struct branch_error_task *)data;
+	if (!task)
+		return NULL;
+
+	gst_master_pipeline_t *hub = task->hub;
+	gst_master_branch_t *branch = task->branch;
+
+	if (hub && branch)
+	{
+		/* Detach only this failing branch without touching master or neighboring branches */
+		gst_master_branch_ref(branch);
+		gst_master_pipeline_detach_branch(hub, branch);
+
+		g_mutex_lock(&hub->branch_mutex);
+		gst_master_branch_error_cb cb = branch->error_cb;
+		gpointer ud = branch->error_user_data;
+		g_mutex_unlock(&hub->branch_mutex);
+
+		if (cb)
+			cb(branch, task->error_msg ? task->error_msg : "branch error", ud);
+
+		gst_master_branch_unref(branch);
+	}
+
+	g_free(task->error_msg);
+
+	if (hub)
+	{
+		g_mutex_lock(&hub->error_task_mutex);
+		if (hub->pending_error_tasks > 0)
+			hub->pending_error_tasks--;
+		if (hub->pending_error_tasks == 0)
+			g_cond_broadcast(&hub->error_task_cond);
+		g_mutex_unlock(&hub->error_task_mutex);
+	}
+
+	g_free(task);
+	return NULL;
+}
+
 static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpointer user_data)
 {
 	UNUSED_PARAMETER(bus);
@@ -517,9 +597,76 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 		GError *err = NULL;
 		gchar *debug_info = NULL;
 		gst_message_parse_error(msg, &err, &debug_info);
+		const char *src_name = GST_MESSAGE_SRC(msg) ? GST_ELEMENT_NAME(GST_MESSAGE_SRC(msg)) : "unknown";
+		const char *err_text = (err && err->message) ? err->message : "unknown";
+
+		/* Isolate errors originating inside an attached output branch bin */
+		gst_master_branch_t *owner = NULL;
+		bool already_handled = false;
+		g_mutex_lock(&hub->branch_mutex);
+		owner = find_owning_branch_locked(hub, GST_MESSAGE_SRC(msg));
+		if (owner)
+		{
+			gst_master_branch_ref(owner);
+			already_handled = owner->detaching || !g_atomic_int_compare_and_exchange(&owner->failed, 0, 1);
+		}
+		g_mutex_unlock(&hub->branch_mutex);
+
+		if (owner)
+		{
+			blog(LOG_ERROR, "[obs-gstreamer-master] Isolated error in branch '%s' (element '%s'): %s (debug: %s) — master pipeline unaffected",
+				owner->name ? owner->name : "branch",
+				src_name,
+				err_text,
+				debug_info ? debug_info : "none");
+
+			if (!already_handled && !g_atomic_int_get(&hub->destroying))
+			{
+				struct branch_error_task *task = g_new0(struct branch_error_task, 1);
+				task->hub = hub;
+				task->branch = owner; /* transfers our ref */
+				task->error_msg = g_strdup(err_text);
+
+				g_mutex_lock(&hub->error_task_mutex);
+				if (!g_atomic_int_get(&hub->destroying))
+				{
+					hub->pending_error_tasks++;
+					GThread *t = g_thread_new("hub-branch-err", branch_error_detach_thread, task);
+					if (t)
+					{
+						g_thread_unref(t);
+						g_mutex_unlock(&hub->error_task_mutex);
+					}
+					else
+					{
+						hub->pending_error_tasks--;
+						g_mutex_unlock(&hub->error_task_mutex);
+						gst_master_branch_unref(owner);
+						g_free(task->error_msg);
+						g_free(task);
+					}
+				}
+				else
+				{
+					g_mutex_unlock(&hub->error_task_mutex);
+					gst_master_branch_unref(owner);
+					g_free(task->error_msg);
+					g_free(task);
+				}
+			}
+			else
+			{
+				gst_master_branch_unref(owner);
+			}
+
+			if (err) g_error_free(err);
+			g_free(debug_info);
+			return GST_BUS_DROP;
+		}
+
 		blog(LOG_ERROR, "[obs-gstreamer-master] Pipeline error from '%s': %s (debug: %s)",
-			GST_ELEMENT_NAME(GST_MESSAGE_SRC(msg)),
-			err ? err->message : "unknown",
+			src_name,
+			err_text,
 			debug_info ? debug_info : "none");
 		if (err) g_error_free(err);
 		g_free(debug_info);
@@ -1834,15 +1981,21 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 {
 	if (!hub) return;
 
-	int prev = g_atomic_int_add(&hub->active_destinations, delta);
+	bool notify = false;
+	bool notify_active = false;
+	gst_master_state_cb cb = NULL;
+	gpointer ud = NULL;
+
+	/* Serialize active_destinations and PAUSED<->PLAYING transitions to prevent out-of-order state flips */
+	g_mutex_lock(&hub->state_mutex);
+
+	int prev = hub->active_destinations;
 	int updated = prev + delta;
 	if (updated < 0)
-	{
-		g_atomic_int_set(&hub->active_destinations, 0);
 		updated = 0;
-	}
+	hub->active_destinations = updated;
 
-	if (prev == 0 && updated > 0)
+	if (prev == 0 && updated > 0 && !g_atomic_int_get(&hub->destroying))
 	{
 		g_atomic_int_set(&hub->pipeline_failed, 0);
 		hub->texture_drop_count = 0;
@@ -1858,27 +2011,31 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 
 		gst_master_pipeline_request_keyframe(hub);
 
-		g_mutex_lock(&hub->state_mutex);
-		gst_master_state_cb cb = hub->state_cb;
-		gpointer ud = hub->state_user_data;
-		g_mutex_unlock(&hub->state_mutex);
-		if (cb) cb(true, ud);
+		cb = hub->state_cb;
+		ud = hub->state_user_data;
+		notify = (cb != NULL);
+		notify_active = true;
 	}
 	else if (prev > 0 && updated == 0)
 	{
 		blog(LOG_INFO, "[obs-gstreamer-master] All destinations inactive. Pausing encoder pipeline (0%% CPU/GPU).");
-		if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
+		if (hub->pipe && !g_atomic_int_get(&hub->destroying))
+			gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
 
 		g_mutex_lock(&hub->pts_mutex);
 		hub->has_first_pts = false;
 		g_mutex_unlock(&hub->pts_mutex);
 
-		g_mutex_lock(&hub->state_mutex);
-		gst_master_state_cb cb = hub->state_cb;
-		gpointer ud = hub->state_user_data;
-		g_mutex_unlock(&hub->state_mutex);
-		if (cb) cb(false, ud);
+		cb = hub->state_cb;
+		ud = hub->state_user_data;
+		notify = (cb != NULL);
+		notify_active = false;
 	}
+
+	g_mutex_unlock(&hub->state_mutex);
+
+	if (notify)
+		cb(notify_active, ud);
 }
 
 struct branch_unlink_sync
@@ -1923,9 +2080,59 @@ static GstPadProbeReturn branch_unlink_idle_probe(GstPad *pad, GstPadProbeInfo *
 	return GST_PAD_PROBE_REMOVE;
 }
 
+gst_master_branch_t *gst_master_branch_ref(gst_master_branch_t *branch)
+{
+	if (!branch) return NULL;
+	g_atomic_int_inc(&branch->refcount);
+	return branch;
+}
+
+void gst_master_branch_unref(gst_master_branch_t *branch)
+{
+	if (!branch) return;
+	if (g_atomic_int_dec_and_test(&branch->refcount))
+	{
+		if (branch->error_user_data_destroy && branch->error_user_data)
+			branch->error_user_data_destroy(branch->error_user_data);
+		bfree(branch->name);
+		bfree(branch);
+	}
+}
+
+void gst_master_pipeline_set_branch_error_cb(gst_master_pipeline_t *hub, gst_master_branch_t *branch, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify)
+{
+	if (!hub || !branch)
+	{
+		if (destroy_notify && user_data)
+			destroy_notify(user_data);
+		return;
+	}
+	g_mutex_lock(&hub->branch_mutex);
+	if (branch->error_user_data_destroy && branch->error_user_data)
+		branch->error_user_data_destroy(branch->error_user_data);
+	branch->error_cb = cb;
+	branch->error_user_data = user_data;
+	branch->error_user_data_destroy = destroy_notify;
+	g_mutex_unlock(&hub->branch_mutex);
+}
+
+bool gst_master_pipeline_has_errorignore(void)
+{
+	static gsize init = 0;
+	static gboolean available = FALSE;
+	if (g_once_init_enter(&init))
+	{
+		available = gst_master_pipeline_element_available("errorignore") ? TRUE : FALSE;
+		if (!available)
+			blog(LOG_WARNING, "[obs-gstreamer-master] GStreamer 'errorignore' element unavailable; branch flow-return isolation will rely on bus error handling only");
+		g_once_init_leave(&init, 1);
+	}
+	return available != FALSE;
+}
+
 static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, bool already_in_pipe)
 {
-	if (!hub || !hub->pipe || !hub->tee || !branch_bin)
+	if (!hub || !hub->pipe || !hub->tee || !branch_bin || g_atomic_int_get(&hub->destroying))
 		return NULL;
 
 	GstPad *sink_pad = gst_element_get_static_pad(branch_bin, "sink");
@@ -1937,6 +2144,8 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	}
 
 	gst_master_branch_t *branch = bzalloc(sizeof(gst_master_branch_t));
+	/* Two refs initially: one owned by hub->branches, one returned to caller */
+	g_atomic_int_set(&branch->refcount, 2);
 	branch->hub = hub;
 	branch->bin = gst_object_ref(branch_bin);
 	branch->sink_pad = sink_pad;
@@ -1944,36 +2153,78 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	g_atomic_int_set(&branch->waiting_for_keyframe, wait_for_keyframe ? 1 : 0);
 	g_atomic_int_set(&branch->active, 1);
 
-	g_mutex_lock(&hub->branch_mutex);
-
+	/* Add bin to hub->pipe WITHOUT holding branch_mutex so sync bus errors never deadlock */
 	if (!already_in_pipe && !gst_bin_add(GST_BIN(hub->pipe), branch_bin))
 	{
-		g_mutex_unlock(&hub->branch_mutex);
 		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to add branch '%s' into master pipeline", branch->name);
 		gst_object_unref(branch->sink_pad);
 		gst_object_unref(branch->bin);
-		bfree(branch->name);
-		bfree(branch);
+		branch->sink_pad = NULL;
+		branch->bin = NULL;
+		gst_master_branch_unref(branch); /* drop hub ref */
+		gst_master_branch_unref(branch); /* drop caller ref */
 		return NULL;
 	}
 
-	branch->tee_pad = gst_element_request_pad_simple(hub->tee, "src_%u");
-	if (!branch->tee_pad)
+	/* Register branch BEFORE syncing state so any synchronous GST_MESSAGE_ERROR is isolated to this branch */
+	g_mutex_lock(&hub->branch_mutex);
+	if (!hub->branches)
+		hub->branches = g_ptr_array_new();
+	g_ptr_array_add(hub->branches, branch);
+	g_mutex_unlock(&hub->branch_mutex);
+
+	if (!gst_element_sync_state_with_parent(branch_bin) || g_atomic_int_get(&branch->failed))
 	{
-		if (!already_in_pipe)
-			gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+		blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed to sync state with master pipeline; isolating without affecting master",
+			branch->name);
+		g_mutex_lock(&hub->branch_mutex);
+		g_ptr_array_remove_fast(hub->branches, branch);
+		branch->detaching = true;
 		g_mutex_unlock(&hub->branch_mutex);
-		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to request src pad from hub_tee for branch '%s'", branch->name);
+
+		if (!already_in_pipe)
+		{
+			gst_element_set_state(branch_bin, GST_STATE_NULL);
+			if (GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub->pipe))
+				gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+		}
 		gst_object_unref(branch->sink_pad);
 		gst_object_unref(branch->bin);
-		bfree(branch->name);
-		bfree(branch);
+		branch->sink_pad = NULL;
+		branch->bin = NULL;
+		gst_master_branch_unref(branch); /* drop hub ref */
+		gst_master_branch_unref(branch); /* drop caller ref */
 		return NULL;
 	}
 
+	GstPad *tee_pad = gst_element_request_pad_simple(hub->tee, "src_%u");
+	if (!tee_pad)
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to request src pad from hub_tee for branch '%s'", branch->name);
+		g_mutex_lock(&hub->branch_mutex);
+		g_ptr_array_remove_fast(hub->branches, branch);
+		branch->detaching = true;
+		g_mutex_unlock(&hub->branch_mutex);
+
+		if (!already_in_pipe)
+		{
+			gst_element_set_state(branch_bin, GST_STATE_NULL);
+			if (GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub->pipe))
+				gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+		}
+		gst_object_unref(branch->sink_pad);
+		gst_object_unref(branch->bin);
+		branch->sink_pad = NULL;
+		branch->bin = NULL;
+		gst_master_branch_unref(branch); /* drop hub ref */
+		gst_master_branch_unref(branch); /* drop caller ref */
+		return NULL;
+	}
+
+	gulong keyframe_probe_id = 0;
 	if (wait_for_keyframe)
 	{
-		branch->keyframe_probe_id = gst_pad_add_probe(
+		keyframe_probe_id = gst_pad_add_probe(
 			branch->sink_pad,
 			GST_PAD_PROBE_TYPE_BUFFER,
 			branch_keyframe_gate_probe,
@@ -1981,41 +2232,43 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 			NULL);
 	}
 
-	if (!gst_element_sync_state_with_parent(branch_bin))
-	{
-		blog(LOG_WARNING, "[obs-gstreamer-master] gst_element_sync_state_with_parent returned FALSE for branch '%s'", branch->name);
-	}
+	g_mutex_lock(&hub->branch_mutex);
+	branch->tee_pad = tee_pad;
+	branch->keyframe_probe_id = keyframe_probe_id;
+	g_mutex_unlock(&hub->branch_mutex);
 
-	GstPadLinkReturn link_ret = gst_pad_link(branch->tee_pad, branch->sink_pad);
-	if (link_ret != GST_PAD_LINK_OK)
+	GstPadLinkReturn link_ret = gst_pad_link(tee_pad, branch->sink_pad);
+	if (link_ret != GST_PAD_LINK_OK || g_atomic_int_get(&branch->failed))
 	{
 		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to link hub_tee -> branch '%s': %s",
 			branch->name, gst_pad_link_get_name(link_ret));
-		if (branch->keyframe_probe_id)
-		{
-			gst_pad_remove_probe(branch->sink_pad, branch->keyframe_probe_id);
-			branch->keyframe_probe_id = 0;
-		}
-		gst_element_release_request_pad(hub->tee, branch->tee_pad);
-		gst_object_unref(branch->tee_pad);
+		g_mutex_lock(&hub->branch_mutex);
+		g_ptr_array_remove_fast(hub->branches, branch);
+		branch->detaching = true;
+		branch->tee_pad = NULL;
+		branch->keyframe_probe_id = 0;
+		g_mutex_unlock(&hub->branch_mutex);
+
+		if (keyframe_probe_id)
+			gst_pad_remove_probe(branch->sink_pad, keyframe_probe_id);
+		if (gst_pad_is_linked(tee_pad))
+			gst_pad_unlink(tee_pad, branch->sink_pad);
+		gst_element_release_request_pad(hub->tee, tee_pad);
+		gst_object_unref(tee_pad);
 		if (!already_in_pipe)
 		{
 			gst_element_set_state(branch_bin, GST_STATE_NULL);
-			gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+			if (GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub->pipe))
+				gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
 		}
-		g_mutex_unlock(&hub->branch_mutex);
 		gst_object_unref(branch->sink_pad);
 		gst_object_unref(branch->bin);
-		bfree(branch->name);
-		bfree(branch);
+		branch->sink_pad = NULL;
+		branch->bin = NULL;
+		gst_master_branch_unref(branch); /* drop hub ref */
+		gst_master_branch_unref(branch); /* drop caller ref */
 		return NULL;
 	}
-
-	if (!hub->branches)
-		hub->branches = g_ptr_array_new();
-	g_ptr_array_add(hub->branches, branch);
-
-	g_mutex_unlock(&hub->branch_mutex);
 
 	blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' attached directly to hub_tee (single pipeline, shared clock)",
 		branch->name);
@@ -2144,21 +2397,26 @@ static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch
 	blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' detached from hub_tee",
 		branch->name ? branch->name : "branch");
 	bool was_active = g_atomic_int_compare_and_exchange(&branch->active, 1, 0);
-	bfree(branch->name);
-	bfree(branch);
 
 	if (removed && decrement_active && was_active)
 		update_active_destinations(hub, -1);
+
+	if (removed)
+		gst_master_branch_unref(branch); /* drop hub->branches ref */
 }
 
 void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch)
 {
-	detach_branch_internal(hub, branch, true);
+	if (!branch) return;
+	if (hub)
+		detach_branch_internal(hub, branch, true);
+	gst_master_branch_unref(branch); /* drop caller ref */
 }
 
 void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active)
 {
 	if (!hub || !branch) return;
+	if (g_atomic_int_get(&branch->failed)) return;
 	if (active)
 	{
 		if (g_atomic_int_compare_and_exchange(&branch->active, 0, 1))
@@ -2194,6 +2452,8 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 	g_mutex_init(&hub->branch_mutex);
 	g_mutex_init(&hub->state_mutex);
 	g_mutex_init(&hub->pts_mutex);
+	g_mutex_init(&hub->error_task_mutex);
+	g_cond_init(&hub->error_task_cond);
 
 	hub->clock = gst_system_clock_obtain();
 	if (hub->clock)
@@ -2452,18 +2712,27 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 {
 	if (!hub) return;
 
+	g_atomic_int_set(&hub->destroying, 1);
+
 	/* Detach any remaining output branches before tearing down hub->pipe */
 	while (true)
 	{
 		g_mutex_lock(&hub->branch_mutex);
 		gst_master_branch_t *branch = (hub->branches && hub->branches->len > 0)
-			? g_ptr_array_index(hub->branches, 0)
+			? gst_master_branch_ref(g_ptr_array_index(hub->branches, 0))
 			: NULL;
 		g_mutex_unlock(&hub->branch_mutex);
 		if (!branch)
 			break;
 		detach_branch_internal(hub, branch, false);
+		gst_master_branch_unref(branch);
 	}
+
+	/* Wait for any in-flight async branch error handlers before destroying hub->pipe */
+	g_mutex_lock(&hub->error_task_mutex);
+	while (hub->pending_error_tasks > 0)
+		g_cond_wait(&hub->error_task_cond, &hub->error_task_mutex);
+	g_mutex_unlock(&hub->error_task_mutex);
 
 	if (hub->pipe)
 	{
@@ -2559,6 +2828,8 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 		hub->branches = NULL;
 	}
 
+	g_cond_clear(&hub->error_task_cond);
+	g_mutex_clear(&hub->error_task_mutex);
 	g_mutex_clear(&hub->branch_mutex);
 	g_mutex_clear(&hub->state_mutex);
 	g_mutex_clear(&hub->pts_mutex);

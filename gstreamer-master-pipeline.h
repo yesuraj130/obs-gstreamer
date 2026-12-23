@@ -39,8 +39,11 @@ typedef struct gst_master_branch gst_master_branch_t;
 
 typedef void (*gst_master_state_cb)(bool active, gpointer user_data);
 
+typedef void (*gst_master_branch_error_cb)(gst_master_branch_t *branch, const char *error_msg, gpointer user_data);
+
 struct gst_master_branch
 {
+	volatile gint refcount;
 	gst_master_pipeline_t *hub;
 	GstElement *bin;
 	GstPad *tee_pad;
@@ -48,8 +51,12 @@ struct gst_master_branch
 	gulong keyframe_probe_id;
 	volatile gint waiting_for_keyframe;
 	volatile gint active;
+	volatile gint failed;
 	char *name;
 	bool detaching;
+	gst_master_branch_error_cb error_cb;
+	gpointer error_user_data;
+	GDestroyNotify error_user_data_destroy;
 };
 
 #if HAVE_GST_D3D11
@@ -127,6 +134,10 @@ struct gst_master_pipeline
 
 	GPtrArray *branches;
 	GMutex branch_mutex;
+	gint pending_error_tasks;
+	GMutex error_task_mutex;
+	GCond error_task_cond;
+	volatile gint destroying;
 
 	gst_master_state_cb state_cb;
 	gpointer state_user_data;
@@ -153,6 +164,10 @@ gst_master_branch_t *gst_master_pipeline_attach_branch(gst_master_pipeline_t *hu
 gst_master_branch_t *gst_master_pipeline_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe);
 void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch);
 void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active);
+void gst_master_pipeline_set_branch_error_cb(gst_master_pipeline_t *hub, gst_master_branch_t *branch, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
+gst_master_branch_t *gst_master_branch_ref(gst_master_branch_t *branch);
+void gst_master_branch_unref(gst_master_branch_t *branch);
+bool gst_master_pipeline_has_errorignore(void);
 void gst_master_pipeline_request_keyframe(gst_master_pipeline_t *hub);
 
 #ifdef __cplusplus
