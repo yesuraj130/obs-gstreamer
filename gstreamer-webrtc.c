@@ -32,6 +32,7 @@
 #define GST_USE_UNSTABLE_API
 #endif
 
+#include <stdio.h>
 #include <gst/app/app.h>
 #include <gst/sdp/sdp.h>
 #include <gst/video/video.h>
