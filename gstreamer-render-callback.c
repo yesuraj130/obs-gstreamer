@@ -19,7 +19,9 @@ struct gst_render_callback
 	gs_texrender_t *texrender;
 
 	GMutex hook_mutex;
+	GMutex hook_op_mutex;
 	bool destroying;
+	bool used_main_rendered;
 	volatile gint hook_active;
 	bool main_texture_null_logged;
 	GCond idle_cond;
@@ -97,7 +99,19 @@ static void render_callback_handler(void *param, uint32_t cx, uint32_t cy)
 
 	if (source_type == GST_SOURCE_SOURCE && source_ref)
 	{
-		obs_source_video_render(source_ref);
+		uint32_t sw = obs_source_get_width(source_ref);
+		uint32_t sh = obs_source_get_height(source_ref);
+		if (sw > 0 && sh > 0 && (sw != width || sh != height))
+		{
+			gs_matrix_push();
+			gs_matrix_scale3f((float)width / (float)sw, (float)height / (float)sh, 1.0f);
+			obs_source_video_render(source_ref);
+			gs_matrix_pop();
+		}
+		else
+		{
+			obs_source_video_render(source_ref);
+		}
 	}
 	else if (view)
 	{
@@ -132,17 +146,29 @@ static void pipeline_state_change(bool active, void *user_data)
 	gst_render_callback_t *cb = (gst_render_callback_t *)user_data;
 	if (!cb) return;
 
+	g_mutex_lock(&cb->hook_op_mutex);
 	g_mutex_lock(&cb->hook_mutex);
 	if (cb->destroying)
 	{
 		g_mutex_unlock(&cb->hook_mutex);
+		g_mutex_unlock(&cb->hook_op_mutex);
 		return;
 	}
 
-	if (active && !g_atomic_int_get(&cb->hook_active))
+	bool is_active = g_atomic_int_get(&cb->hook_active) != 0;
+	gst_source_type_t source_type = cb->source_type;
+	bool used_main_rendered = cb->used_main_rendered;
+
+	if (active && !is_active)
 	{
 		obs_main_rendered_callback_fn add_rendered = obs_resolve_add_main_rendered_callback();
-		if (cb->source_type == GST_SOURCE_MAIN_OUTPUT && add_rendered)
+		obs_main_rendered_callback_fn remove_rendered = obs_resolve_remove_main_rendered_callback();
+		bool use_rendered = (source_type == GST_SOURCE_MAIN_OUTPUT && add_rendered && remove_rendered);
+		cb->used_main_rendered = use_rendered;
+		g_atomic_int_set(&cb->hook_active, 1);
+		g_mutex_unlock(&cb->hook_mutex);
+
+		if (use_rendered)
 		{
 			add_rendered(render_callback_main_rendered_handler, cb);
 			blog(LOG_INFO, "[obs-gstreamer-render-callback] Attached post-frame render callback (obs_add_main_rendered_callback)");
@@ -152,25 +178,33 @@ static void pipeline_state_change(bool active, void *user_data)
 			obs_add_main_render_callback(render_callback_handler, cb);
 			blog(LOG_INFO, "[obs-gstreamer-render-callback] Attached in-frame render callback (obs_add_main_render_callback)");
 		}
-		g_atomic_int_set(&cb->hook_active, 1);
+		g_mutex_unlock(&cb->hook_op_mutex);
+		return;
 	}
-	else if (!active && g_atomic_int_get(&cb->hook_active))
+	else if (!active && is_active)
 	{
+		g_atomic_int_set(&cb->hook_active, 0);
+		cb->used_main_rendered = false;
+		g_mutex_unlock(&cb->hook_mutex);
+
 		obs_main_rendered_callback_fn remove_rendered = obs_resolve_remove_main_rendered_callback();
-		if (cb->source_type == GST_SOURCE_MAIN_OUTPUT && remove_rendered)
+		if (used_main_rendered && remove_rendered)
 			remove_rendered(render_callback_main_rendered_handler, cb);
 		else
 			obs_remove_main_render_callback(render_callback_handler, cb);
-		g_atomic_int_set(&cb->hook_active, 0);
 		blog(LOG_INFO, "[obs-gstreamer-render-callback] Pipeline idle: detached render callback (0%% GPU)");
+		g_mutex_unlock(&cb->hook_op_mutex);
+		return;
 	}
 	g_mutex_unlock(&cb->hook_mutex);
+	g_mutex_unlock(&cb->hook_op_mutex);
 }
 
 gst_render_callback_t *gst_render_callback_create(gst_source_type_t type, const char *scene_name, const char *item_name, const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t fps_num, uint32_t fps_den)
 {
 	gst_render_callback_t *cb = bzalloc(sizeof(gst_render_callback_t));
 	g_mutex_init(&cb->hook_mutex);
+	g_mutex_init(&cb->hook_op_mutex);
 	g_cond_init(&cb->idle_cond);
 	cb->source_type = type;
 
@@ -190,6 +224,7 @@ gst_render_callback_t *gst_render_callback_create(gst_source_type_t type, const 
 		{
 			blog(LOG_ERROR, "[obs-gstreamer-render-callback] Failed to resolve target OBS source");
 			g_cond_clear(&cb->idle_cond);
+			g_mutex_clear(&cb->hook_op_mutex);
 			g_mutex_clear(&cb->hook_mutex);
 			bfree(cb);
 			return NULL;
@@ -212,6 +247,7 @@ gst_render_callback_t *gst_render_callback_create(gst_source_type_t type, const 
 	{
 		if (cb->source) obs_source_release(cb->source);
 		g_cond_clear(&cb->idle_cond);
+		g_mutex_clear(&cb->hook_op_mutex);
 		g_mutex_clear(&cb->hook_mutex);
 		bfree(cb);
 		return NULL;
@@ -248,21 +284,24 @@ void gst_render_callback_destroy(gst_render_callback_t *cb)
 {
 	if (!cb) return;
 
+	g_mutex_lock(&cb->hook_op_mutex);
 	g_mutex_lock(&cb->hook_mutex);
 	cb->destroying = true;
 	bool had_hook = g_atomic_int_get(&cb->hook_active) != 0;
-	gst_source_type_t source_type = cb->source_type;
+	bool used_main_rendered = cb->used_main_rendered;
+	cb->used_main_rendered = false;
 	g_atomic_int_set(&cb->hook_active, 0);
 	g_mutex_unlock(&cb->hook_mutex);
 
 	if (had_hook)
 	{
 		obs_main_rendered_callback_fn remove_rendered = obs_resolve_remove_main_rendered_callback();
-		if (source_type == GST_SOURCE_MAIN_OUTPUT && remove_rendered)
+		if (used_main_rendered && remove_rendered)
 			remove_rendered(render_callback_main_rendered_handler, cb);
 		else
 			obs_remove_main_render_callback(render_callback_handler, cb);
 	}
+	g_mutex_unlock(&cb->hook_op_mutex);
 
 	g_mutex_lock(&cb->hook_mutex);
 	while (cb->in_flight > 0)
@@ -299,6 +338,7 @@ void gst_render_callback_destroy(gst_render_callback_t *cb)
 		obs_source_release(source);
 	}
 	g_cond_clear(&cb->idle_cond);
+	g_mutex_clear(&cb->hook_op_mutex);
 	g_mutex_clear(&cb->hook_mutex);
 	bfree(cb);
 }

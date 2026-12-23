@@ -873,9 +873,9 @@ void gstreamer_source_play_pause(void *user_data, bool pause)
 void gstreamer_source_restart(void *user_data)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data) return;
+	if (!data || !data->gstreamer_source) return;
 
-	const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
+	const char *source_name = obs_source_get_name(data->gstreamer_source);
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: Restarting pipeline", source_name ? source_name : "gstreamer-source");
 
 	obs_data_t *settings = obs_source_get_settings(data->gstreamer_source);

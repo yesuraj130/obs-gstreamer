@@ -46,6 +46,7 @@ struct gst_master_branch
 	volatile gint refcount;
 	gst_master_pipeline_t *hub;
 	GstElement *bin;
+	GstElement *aux_element;
 	GstPad *tee_pad;
 	GstPad *sink_pad;
 	gulong keyframe_probe_id;
@@ -58,6 +59,9 @@ struct gst_master_branch
 	gpointer error_user_data;
 	GDestroyNotify error_user_data_destroy;
 };
+
+#define GST_MASTER_MAX_GPU_SLOTS 4
+#define GST_MASTER_DEFAULT_GPU_SLOTS 2
 
 #if HAVE_GST_D3D11
 typedef struct gst_d3d11_texture_slot
@@ -103,15 +107,24 @@ struct gst_master_pipeline
 
 	/* Monotonic timestamp alignment from OBS frame timestamps to hub->pipe running time */
 	GMutex pts_mutex;
+	volatile gint has_first_pts_atomic;
+	volatile gint need_startup_keyframe;
 	bool has_first_pts;
 	uint64_t first_obs_pts;
 	uint64_t gst_base_running_time;
 	uint64_t last_pts;
+	uint64_t cached_frame_duration;
+	int gpu_buffer_slots;
 
 #if HAVE_GST_D3D11
 	GstD3D11Device *d3d11_device;
 	ID3D11Device *d3d11_native_device;
-	gst_d3d11_texture_slot_t d3d11_slot;
+	gst_d3d11_texture_slot_t d3d11_slots[GST_MASTER_MAX_GPU_SLOTS];
+	int d3d11_slot_count;
+	uint32_t d3d11_slot_cursor;
+	GstAllocator *d3d11_allocator;
+	GstVideoInfo d3d11_video_info;
+	bool d3d11_info_valid;
 	bool d3d11_texture_ready;
 	bool is_d3d11_encoder;
 #endif
@@ -119,7 +132,12 @@ struct gst_master_pipeline
 	GstGLDisplay *gl_display;
 	GstGLContext *gl_app_context;
 	GstGLContext *gl_context;
-	gst_gl_texture_slot_t gl_slot;
+	gst_gl_texture_slot_t gl_slots[GST_MASTER_MAX_GPU_SLOTS];
+	int gl_slot_count;
+	uint32_t gl_slot_cursor;
+	GstAllocator *gl_allocator;
+	GstVideoInfo gl_video_info;
+	bool gl_info_valid;
 	bool gl_texture_ready;
 	bool gl_rgb_pipeline;
 #endif
@@ -173,6 +191,8 @@ gst_master_branch_t *gst_master_pipeline_link_branch_with_error_cb(gst_master_pi
 void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch);
 void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active);
 void gst_master_pipeline_set_branch_error_cb(gst_master_pipeline_t *hub, gst_master_branch_t *branch, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
+void gst_master_pipeline_set_branch_aux_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *aux_element);
+void gst_master_pipeline_set_gpu_buffer_slots(gst_master_pipeline_t *hub, int slots);
 gst_master_branch_t *gst_master_branch_ref(gst_master_branch_t *branch);
 void gst_master_branch_unref(gst_master_branch_t *branch);
 bool gst_master_pipeline_has_errorignore(void);

@@ -13,9 +13,11 @@ struct gst_filter_callback
 	obs_source_t *target;
 	gst_master_pipeline_t *pipeline;
 	GMutex hook_mutex;
+	GMutex hook_op_mutex;
 	GCond idle_cond;
 	gint in_flight;
 	bool destroying;
+	bool used_main_rendered;
 	volatile gint hook_active;
 	bool filter_attached;
 };
@@ -35,6 +37,7 @@ struct filter_private_data
 	enum gs_color_format format;
 	bool active;
 	bool rendering;
+	volatile gint offscreen_capture;
 	uint64_t last_frame_time;
 	uint64_t render_count;
 };
@@ -165,8 +168,21 @@ static void filter_cb_video_render(void *p, gs_effect_t *effect)
 	gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
 	gs_ortho(0.0f, (float)data->width, 0.0f, (float)data->height, -100.0f, 100.0f);
 
+	uint32_t target_w = obs_source_get_width(target);
+	uint32_t target_h = obs_source_get_height(target);
+
 	data->rendering = true;
-	obs_source_video_render(target);
+	if (target_w > 0 && target_h > 0 && (target_w != data->width || target_h != data->height))
+	{
+		gs_matrix_push();
+		gs_matrix_scale3f((float)data->width / (float)target_w, (float)data->height / (float)target_h, 1.0f);
+		obs_source_video_render(target);
+		gs_matrix_pop();
+	}
+	else
+	{
+		obs_source_video_render(target);
+	}
 	data->rendering = false;
 	gs_texrender_end(data->texrender);
 
@@ -187,6 +203,9 @@ static void filter_cb_video_render(void *p, gs_effect_t *effect)
 
 	gst_master_pipeline_push_texture(pipeline, texture, cur_frame_time ? cur_frame_time : os_gettime_ns());
 
+	if (g_atomic_int_get(&data->offscreen_capture))
+		goto done_in_flight;
+
 	gs_effect_t *filter_effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 	gs_eparam_t *image_param = filter_effect ? gs_effect_get_param_by_name(filter_effect, "image") : NULL;
 	if (!image_param)
@@ -196,8 +215,8 @@ static void filter_cb_video_render(void *p, gs_effect_t *effect)
 		goto done_in_flight;
 	}
 
-	uint32_t draw_w = obs_source_get_width(target);
-	uint32_t draw_h = obs_source_get_height(target);
+	uint32_t draw_w = target_w;
+	uint32_t draw_h = target_h;
 	if (draw_w == 0 || draw_h == 0)
 	{
 		draw_w = data->width;
@@ -278,13 +297,13 @@ static void filter_cb_post_rendered_handler(void *param)
 	gs_texrender_reset(data->scratch_texrender);
 	if (gs_texrender_begin(data->scratch_texrender, data->width, data->height))
 	{
-		struct vec4 clear_color;
-		vec4_zero(&clear_color);
-		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
 		gs_ortho(0.0f, (float)data->width, 0.0f, (float)data->height, -100.0f, 100.0f);
 
-		// Calling obs_source_video_render on target automatically triggers its filter callback!
+		// Calling obs_source_video_render on target automatically triggers its filter callback;
+		// mark offscreen_capture so filter_cb_video_render skips the unused scratch sprite draw.
+		g_atomic_int_set(&data->offscreen_capture, 1);
 		obs_source_video_render(target_ref);
+		g_atomic_int_set(&data->offscreen_capture, 0);
 
 		gs_texrender_end(data->scratch_texrender);
 	}
@@ -340,14 +359,32 @@ static void pipeline_state_change(bool active, void *user_data)
 	gst_filter_callback_t *cb = (gst_filter_callback_t *)user_data;
 	if (!cb) return;
 
+	g_mutex_lock(&cb->hook_op_mutex);
 	g_mutex_lock(&cb->hook_mutex);
 	if (cb->destroying || !cb->filter || !cb->target)
 	{
 		g_mutex_unlock(&cb->hook_mutex);
+		g_mutex_unlock(&cb->hook_op_mutex);
 		return;
 	}
 
-	struct filter_private_data *priv = (struct filter_private_data *)obs_obj_get_data(cb->filter);
+	obs_source_t *filter_ref = obs_source_get_ref(cb->filter);
+	obs_source_t *target_ref = obs_source_get_ref(cb->target);
+	if (!filter_ref || !target_ref)
+	{
+		g_mutex_unlock(&cb->hook_mutex);
+		g_mutex_unlock(&cb->hook_op_mutex);
+		if (filter_ref) obs_source_release(filter_ref);
+		if (target_ref) obs_source_release(target_ref);
+		return;
+	}
+
+	bool attached = cb->filter_attached;
+	bool hook_active = g_atomic_int_get(&cb->hook_active) != 0;
+	bool used_main_rendered = cb->used_main_rendered;
+	g_mutex_unlock(&cb->hook_mutex);
+
+	struct filter_private_data *priv = (struct filter_private_data *)obs_obj_get_data(filter_ref);
 	if (priv)
 	{
 		g_mutex_lock(&priv->lock);
@@ -359,17 +396,26 @@ static void pipeline_state_change(bool active, void *user_data)
 	obs_main_rendered_callback_fn add_rendered = obs_resolve_add_main_rendered_callback();
 	obs_main_rendered_callback_fn remove_rendered = obs_resolve_remove_main_rendered_callback();
 
-	if (active && !cb->filter_attached)
+	if (active && !attached)
 	{
-		obs_source_filter_add(cb->target, cb->filter);
-		obs_source_inc_active(cb->target);
+		obs_source_filter_add(target_ref, filter_ref);
+		obs_source_inc_active(target_ref);
+		g_mutex_lock(&cb->hook_mutex);
 		cb->filter_attached = true;
-		blog(LOG_INFO, "[obs-gstreamer-filter-callback] Client connected: Attached private filter tap to '%s'",
-			obs_source_get_name_safe(cb->target, "unnamed"));
-
-		if (!g_atomic_int_get(&cb->hook_active))
+		bool use_rendered = (add_rendered && remove_rendered);
+		if (!hook_active)
 		{
-			if (add_rendered)
+			cb->used_main_rendered = use_rendered;
+			g_atomic_int_set(&cb->hook_active, 1);
+		}
+		g_mutex_unlock(&cb->hook_mutex);
+
+		blog(LOG_INFO, "[obs-gstreamer-filter-callback] Client connected: Attached private filter tap to '%s'",
+			obs_source_get_name_safe(target_ref, "unnamed"));
+
+		if (!hook_active)
+		{
+			if (use_rendered)
 			{
 				add_rendered(filter_cb_post_rendered_handler, cb);
 				blog(LOG_INFO, "[obs-gstreamer-filter-callback] Attached post-frame dual rendering hook (obs_add_main_rendered_callback)");
@@ -379,34 +425,43 @@ static void pipeline_state_change(bool active, void *user_data)
 				obs_add_main_render_callback(filter_cb_render_handler, cb);
 				blog(LOG_INFO, "[obs-gstreamer-filter-callback] Attached in-frame dual rendering hook (obs_add_main_render_callback)");
 			}
-			g_atomic_int_set(&cb->hook_active, 1);
 		}
 	}
-	else if (!active && cb->filter_attached)
+	else if (!active && attached)
 	{
-		if (g_atomic_int_get(&cb->hook_active))
+		if (hook_active)
 		{
-			if (add_rendered && remove_rendered)
+			g_mutex_lock(&cb->hook_mutex);
+			g_atomic_int_set(&cb->hook_active, 0);
+			cb->used_main_rendered = false;
+			g_mutex_unlock(&cb->hook_mutex);
+
+			if (used_main_rendered && remove_rendered)
 				remove_rendered(filter_cb_post_rendered_handler, cb);
 			else
 				obs_remove_main_render_callback(filter_cb_render_handler, cb);
-			g_atomic_int_set(&cb->hook_active, 0);
 			blog(LOG_INFO, "[obs-gstreamer-filter-callback] Detached dual rendering hook (pipeline idle)");
 		}
 
-		obs_source_filter_remove(cb->target, cb->filter);
-		obs_source_dec_active(cb->target);
+		obs_source_filter_remove(target_ref, filter_ref);
+		obs_source_dec_active(target_ref);
+		g_mutex_lock(&cb->hook_mutex);
 		cb->filter_attached = false;
+		g_mutex_unlock(&cb->hook_mutex);
 		blog(LOG_INFO, "[obs-gstreamer-filter-callback] All clients disconnected: Removed private filter tap from '%s'",
-			obs_source_get_name_safe(cb->target, "unnamed"));
+			obs_source_get_name_safe(target_ref, "unnamed"));
 	}
-	g_mutex_unlock(&cb->hook_mutex);
+
+	obs_source_release(target_ref);
+	obs_source_release(filter_ref);
+	g_mutex_unlock(&cb->hook_op_mutex);
 }
 
 gst_filter_callback_t *gst_filter_callback_create(gst_source_type_t type, const char *scene_name, const char *item_name, const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t fps_num, uint32_t fps_den)
 {
 	gst_filter_callback_t *cb = bzalloc(sizeof(gst_filter_callback_t));
 	g_mutex_init(&cb->hook_mutex);
+	g_mutex_init(&cb->hook_op_mutex);
 	g_cond_init(&cb->idle_cond);
 
 	obs_source_t *target = gst_resolve_target_source(type, scene_name, item_name);
@@ -414,6 +469,7 @@ gst_filter_callback_t *gst_filter_callback_create(gst_source_type_t type, const 
 	{
 		blog(LOG_ERROR, "[obs-gstreamer-filter-callback] Failed to resolve target OBS source");
 		g_cond_clear(&cb->idle_cond);
+		g_mutex_clear(&cb->hook_op_mutex);
 		g_mutex_clear(&cb->hook_mutex);
 		bfree(cb);
 		return NULL;
@@ -444,6 +500,7 @@ gst_filter_callback_t *gst_filter_callback_create(gst_source_type_t type, const 
 	{
 		obs_source_release(target);
 		g_cond_clear(&cb->idle_cond);
+		g_mutex_clear(&cb->hook_op_mutex);
 		g_mutex_clear(&cb->hook_mutex);
 		bfree(cb);
 		return NULL;
@@ -455,6 +512,7 @@ gst_filter_callback_t *gst_filter_callback_create(gst_source_type_t type, const 
 		obs_source_release(target);
 		gst_master_pipeline_destroy(cb->pipeline);
 		g_cond_clear(&cb->idle_cond);
+		g_mutex_clear(&cb->hook_op_mutex);
 		g_mutex_clear(&cb->hook_mutex);
 		bfree(cb);
 		return NULL;
@@ -500,17 +558,19 @@ void gst_filter_callback_destroy(gst_filter_callback_t *cb)
 {
 	if (!cb) return;
 
+	g_mutex_lock(&cb->hook_op_mutex);
 	g_mutex_lock(&cb->hook_mutex);
 	cb->destroying = true;
 	bool had_hook = g_atomic_int_get(&cb->hook_active) != 0;
+	bool used_main_rendered = cb->used_main_rendered;
+	cb->used_main_rendered = false;
 	g_atomic_int_set(&cb->hook_active, 0);
 	g_mutex_unlock(&cb->hook_mutex);
 
 	if (had_hook)
 	{
-		obs_main_rendered_callback_fn add_rendered = obs_resolve_add_main_rendered_callback();
 		obs_main_rendered_callback_fn remove_rendered = obs_resolve_remove_main_rendered_callback();
-		if (add_rendered && remove_rendered)
+		if (used_main_rendered && remove_rendered)
 			remove_rendered(filter_cb_post_rendered_handler, cb);
 		else
 			obs_remove_main_render_callback(filter_cb_render_handler, cb);
@@ -521,14 +581,8 @@ void gst_filter_callback_destroy(gst_filter_callback_t *cb)
 	while (cb->in_flight > 0)
 		g_cond_wait(&cb->idle_cond, &cb->hook_mutex);
 
-	if (cb->filter_attached && cb->target && cb->filter)
-	{
-		obs_source_filter_remove(cb->target, cb->filter);
-		obs_source_dec_active(cb->target);
-		cb->filter_attached = false;
-		blog(LOG_INFO, "[obs-gstreamer-filter-callback] Released active capture target '%s' and removed filter",
-			obs_source_get_name_safe(cb->target, "unnamed"));
-	}
+	bool was_attached = cb->filter_attached;
+	cb->filter_attached = false;
 	obs_source_t *filter = cb->filter;
 	cb->filter = NULL;
 	obs_source_t *target = cb->target;
@@ -536,6 +590,15 @@ void gst_filter_callback_destroy(gst_filter_callback_t *cb)
 	gst_master_pipeline_t *pipeline = cb->pipeline;
 	cb->pipeline = NULL;
 	g_mutex_unlock(&cb->hook_mutex);
+
+	if (was_attached && target && filter)
+	{
+		obs_source_filter_remove(target, filter);
+		obs_source_dec_active(target);
+		blog(LOG_INFO, "[obs-gstreamer-filter-callback] Released active capture target '%s' and removed filter",
+			obs_source_get_name_safe(target, "unnamed"));
+	}
+	g_mutex_unlock(&cb->hook_op_mutex);
 
 	if (filter)
 	{
@@ -560,6 +623,7 @@ void gst_filter_callback_destroy(gst_filter_callback_t *cb)
 	if (filter) obs_source_release(filter);
 	if (target) obs_source_release(target);
 	g_cond_clear(&cb->idle_cond);
+	g_mutex_clear(&cb->hook_op_mutex);
 	g_mutex_clear(&cb->hook_mutex);
 	bfree(cb);
 }

@@ -407,7 +407,13 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 
 	g_mutex_lock(&hub_media->lock);
 	hub_media->master_branch = linked;
+	GstElement *rtpbin_ref = hub_media->rtpbin ? gst_object_ref(hub_media->rtpbin) : NULL;
 	g_mutex_unlock(&hub_media->lock);
+
+	if (rtpbin_ref) {
+		gst_master_pipeline_set_branch_aux_element(hub, linked, rtpbin_ref);
+		gst_object_unref(rtpbin_ref);
+	}
 
 	if (branch_bin) gst_object_unref(branch_bin);
 	gst_master_pipeline_unref(hub);
@@ -651,14 +657,14 @@ static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
 	const char *ei_frag = hub_errorignore_frag();
 	gchar *default_desc = is_hevc
 		? g_strdup_printf(
-			"queue name=rtsp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"queue name=rtsp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%svideo/x-h265, stream-format=byte-stream, alignment=au ! "
-			"h265parse config-interval=-1 ! rtph265pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency",
+			"rtph265pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency",
 			ei_frag)
 		: g_strdup_printf(
-			"queue name=rtsp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"queue name=rtsp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%svideo/x-h264, stream-format=byte-stream, alignment=au ! "
-			"h264parse config-interval=-1 ! rtph264pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency",
+			"rtph264pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency",
 			ei_frag);
 
 	if (!rtsp_pipeline || !rtsp_pipeline[0] ||
@@ -706,7 +712,7 @@ static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
 		}
 	} else {
 		gchar *joined = g_strdup_printf(
-			"queue name=rtsp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! %s%s",
+			"queue name=rtsp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! %s%s",
 			ei_frag, trimmed);
 		result = bstrdup(joined);
 		g_free(joined);
@@ -803,7 +809,7 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->name = bstrdup(name ? name : "Output");
 	branch->service = bstrdup(requested_service);
 	branch->mount_point = bstrdup(requested_mount);
-	branch->pipeline = pipeline;
+	branch->pipeline = gst_master_pipeline_ref(pipeline);
 	branch->server_entry = server_entry;
 	g_mutex_init(&branch->lock);
 
@@ -817,7 +823,7 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	GstRTSPMediaFactory *factory = GST_RTSP_MEDIA_FACTORY(hub_factory);
 	gst_rtsp_media_factory_set_shared(factory, TRUE);
 	gst_rtsp_media_factory_set_suspend_mode(factory, GST_RTSP_SUSPEND_MODE_NONE);
-	gst_rtsp_media_factory_set_stop_on_disconnect(factory, FALSE);
+	gst_rtsp_media_factory_set_stop_on_disconnect(factory, TRUE);
 
 	GstRTSPLowerTrans proto_mask = GST_RTSP_LOWER_TRANS_UDP | GST_RTSP_LOWER_TRANS_UDP_MCAST | GST_RTSP_LOWER_TRANS_TCP;
 	if (protocols && g_strcmp0(protocols, "tcp") == 0) {
@@ -857,10 +863,15 @@ static bool custom_pipe_needs_decoder(const char *user_pipe)
 	    strstr(user_pipe, "avdec_") ||
 	    strstr(user_pipe, "openh264dec") ||
 	    strstr(user_pipe, "nvh264dec") ||
+	    strstr(user_pipe, "nvh265dec") ||
 	    strstr(user_pipe, "vaapih264dec") ||
+	    strstr(user_pipe, "vaapih265dec") ||
 	    strstr(user_pipe, "vah264dec") ||
+	    strstr(user_pipe, "vah265dec") ||
 	    strstr(user_pipe, "d3d11h264dec") ||
+	    strstr(user_pipe, "d3d11h265dec") ||
 	    strstr(user_pipe, "v4l2h264dec") ||
+	    strstr(user_pipe, "v4l2h265dec") ||
 	    strstr(user_pipe, "vtdec")) {
 		return false;
 	}
@@ -906,13 +917,13 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 
 	if (custom_pipe_needs_decoder(user_pipe)) {
 		launch_str = g_strdup_printf(
-			"queue name=custom_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"queue name=custom_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%s%s ! %s ! decodebin ! videoconvert ! %s",
 			ei_frag, caps_str, parser_str, user_pipe);
 		bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
 	} else {
 		launch_str = g_strdup_printf(
-			"queue name=custom_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"queue name=custom_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%s%s ! %s",
 			ei_frag, caps_str, user_pipe);
 		bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
@@ -924,7 +935,7 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 			}
 			g_free(launch_str);
 			launch_str = g_strdup_printf(
-				"queue name=custom_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"queue name=custom_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 				"%s%s ! %s ! decodebin ! videoconvert ! %s",
 				ei_frag, caps_str, parser_str, user_pipe);
 			bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
@@ -950,7 +961,7 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 	g_atomic_int_set(&branch->refcount, 1);
 	branch->name = bstrdup(name ? name : "Custom Pipeline");
 	branch->is_pipeline = true;
-	branch->pipeline = pipeline;
+	branch->pipeline = gst_master_pipeline_ref(pipeline);
 	branch->active = true;
 	g_mutex_init(&branch->lock);
 
@@ -963,7 +974,10 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 			branch->name);
 		g_mutex_lock(&branch->lock);
 		branch->active = false;
+		gst_master_pipeline_t *pipe_to_unref = branch->pipeline;
+		branch->pipeline = NULL;
 		g_mutex_unlock(&branch->lock);
+		if (pipe_to_unref) gst_master_pipeline_unref(pipe_to_unref);
 		hub_branch_unref(branch);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
@@ -1000,8 +1014,8 @@ static void tcp_client_added_cb(GstElement *sink, GObject *socket, gpointer user
 
 	branch->client_count++;
 	int current_clients = branch->client_count;
-	gst_master_pipeline_t *pipeline = branch->pipeline;
-	gst_master_branch_t *master_branch = branch->master_branch;
+	gst_master_pipeline_t *pipeline = branch->pipeline ? gst_master_pipeline_ref(branch->pipeline) : NULL;
+	gst_master_branch_t *master_branch = branch->master_branch ? gst_master_branch_ref(branch->master_branch) : NULL;
 	bool first_client = (current_clients == 1);
 	if (first_client)
 		g_atomic_int_set(&branch->tcp_flowing, 1);
@@ -1018,8 +1032,12 @@ static void tcp_client_added_cb(GstElement *sink, GObject *socket, gpointer user
 			current_clients);
 	}
 
-	if (pipeline)
+	if (pipeline) {
 		gst_master_pipeline_request_keyframe(pipeline);
+		gst_master_pipeline_unref(pipeline);
+	}
+	if (master_branch)
+		gst_master_branch_unref(master_branch);
 }
 
 static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status, gpointer user_data)
@@ -1038,8 +1056,8 @@ static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status
 
 	if (branch->client_count > 0) branch->client_count--;
 	int remaining = branch->client_count;
-	gst_master_pipeline_t *pipeline = branch->pipeline;
-	gst_master_branch_t *master_branch = branch->master_branch;
+	gst_master_pipeline_t *pipeline = branch->pipeline ? gst_master_pipeline_ref(branch->pipeline) : NULL;
+	gst_master_branch_t *master_branch = branch->master_branch ? gst_master_branch_ref(branch->master_branch) : NULL;
 	if (remaining == 0)
 		g_atomic_int_set(&branch->tcp_flowing, 0);
 	g_mutex_unlock(&branch->lock);
@@ -1054,6 +1072,10 @@ static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status
 			branch->name ? branch->name : "TCP");
 		gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
 	}
+	if (pipeline)
+		gst_master_pipeline_unref(pipeline);
+	if (master_branch)
+		gst_master_branch_unref(master_branch);
 }
 
 struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
@@ -1123,25 +1145,23 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	const char *caps_str = is_hevc
 		? "video/x-h265, stream-format=byte-stream, alignment=au"
 		: "video/x-h264, stream-format=byte-stream, alignment=au";
-	const char *parser_str = is_hevc ? "h265parse config-interval=-1" : "h264parse config-interval=-1";
-
 	const char *ei_frag = hub_errorignore_frag();
 	char *launch_str = NULL;
 	if (g_strcmp0(fmt, "raw") == 0) {
 		launch_str = g_strdup_printf(
-			"queue name=tcp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
-			"%s%s ! %s ! tcpserversink name=tcp_sink async=false",
-			ei_frag, caps_str, parser_str);
+			"queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+			"%s%s ! tcpserversink name=tcp_sink async=false",
+			ei_frag, caps_str);
 	} else if (g_strcmp0(fmt, "mpegts") == 0) {
 		launch_str = g_strdup_printf(
-			"queue name=tcp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
-			"%s%s ! %s ! mpegtsmux alignment=7 ! tcpserversink name=tcp_sink async=false",
-			ei_frag, caps_str, parser_str);
+			"queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+			"%s%s ! mpegtsmux alignment=7 ! tcpserversink name=tcp_sink async=false",
+			ei_frag, caps_str);
 	} else {
 		launch_str = g_strdup_printf(
-			"queue name=tcp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
-			"%s%s ! %s ! gdppay ! tcpserversink name=tcp_sink async=false",
-			ei_frag, caps_str, parser_str);
+			"queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+			"%s%s ! gdppay ! tcpserversink name=tcp_sink async=false",
+			ei_frag, caps_str);
 	}
 
 	GError *err = NULL;
@@ -1180,7 +1200,7 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 		"sync", FALSE,
 		NULL);
 	gst_util_set_object_arg(G_OBJECT(tcp_sink), "sync-method", "latest-keyframe");
-	gst_util_set_object_arg(G_OBJECT(tcp_sink), "recover-policy", "resync-keyframe");
+	gst_util_set_object_arg(G_OBJECT(tcp_sink), "recover-policy", "latest-keyframe");
 
 	struct gst_hub_branch *branch = bzalloc(sizeof(struct gst_hub_branch));
 	g_atomic_int_set(&branch->refcount, 1);
@@ -1189,7 +1209,7 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->service = bstrdup(port_str);
 	branch->is_pipeline = true;
 	branch->is_tcp = true;
-	branch->pipeline = pipeline;
+	branch->pipeline = gst_master_pipeline_ref(pipeline);
 	branch->tcp_in_q = tcp_in_q;
 	branch->tcp_sink = tcp_sink;
 	branch->active = true;
@@ -1220,7 +1240,10 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 			branch->name);
 		g_mutex_lock(&branch->lock);
 		branch->active = false;
+		gst_master_pipeline_t *pipe_to_unref = branch->pipeline;
+		branch->pipeline = NULL;
 		g_mutex_unlock(&branch->lock);
+		if (pipe_to_unref) gst_master_pipeline_unref(pipe_to_unref);
 		if (branch->tcp_gate_probe_id && branch->tcp_in_q) {
 			GstPad *pad = gst_element_get_static_pad(branch->tcp_in_q, "sink");
 			if (pad) {
@@ -1374,15 +1397,17 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 	}
 	int current_clients = branch->client_count;
 
-	gst_master_pipeline_t *pipeline = branch->pipeline;
+	gst_master_pipeline_t *pipeline = branch->pipeline ? gst_master_pipeline_ref(branch->pipeline) : NULL;
 	g_mutex_unlock(&branch->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP media configured on %s%s (active_media=%d, single pipeline hub_tee)",
 		branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
 		current_clients);
 
-	if (pipeline)
+	if (pipeline) {
 		gst_master_pipeline_request_keyframe(pipeline);
+		gst_master_pipeline_unref(pipeline);
+	}
 }
 
 static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
@@ -1409,16 +1434,91 @@ static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
 		remaining);
 }
 
+struct rtsp_unprepare_sync {
+	volatile gint refcount;
+	GMutex lock;
+	GCond cond;
+	bool done;
+	GstRTSPMedia *media;
+};
+
+static void rtsp_unprepare_sync_unref(gpointer data)
+{
+	struct rtsp_unprepare_sync *sync = (struct rtsp_unprepare_sync *)data;
+	if (!sync) return;
+	if (g_atomic_int_dec_and_test(&sync->refcount)) {
+		if (sync->media)
+			gst_object_unref(sync->media);
+		g_cond_clear(&sync->cond);
+		g_mutex_clear(&sync->lock);
+		g_free(sync);
+	}
+}
+
+static gboolean rtsp_unprepare_sync_cb(gpointer data)
+{
+	struct rtsp_unprepare_sync *sync = (struct rtsp_unprepare_sync *)data;
+	if (sync && sync->media)
+		gst_rtsp_media_unprepare(sync->media);
+	if (sync) {
+		g_mutex_lock(&sync->lock);
+		sync->done = true;
+		g_cond_signal(&sync->cond);
+		g_mutex_unlock(&sync->lock);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static void unprepare_media_on_rtsp_context(GstRTSPMedia *media)
+{
+	if (!media) return;
+	g_mutex_lock(&g_rtsp_ctx_mutex);
+	GMainContext *ctx = g_rtsp_context ? g_main_context_ref(g_rtsp_context) : NULL;
+	g_mutex_unlock(&g_rtsp_ctx_mutex);
+
+	if (ctx && !g_main_context_is_owner(ctx)) {
+		struct rtsp_unprepare_sync *sync = g_new0(struct rtsp_unprepare_sync, 1);
+		g_atomic_int_set(&sync->refcount, 2);
+		g_mutex_init(&sync->lock);
+		g_cond_init(&sync->cond);
+		sync->media = gst_object_ref(media);
+		g_main_context_invoke_full(ctx, G_PRIORITY_DEFAULT, rtsp_unprepare_sync_cb,
+			sync, rtsp_unprepare_sync_unref);
+
+		g_mutex_lock(&sync->lock);
+		gint64 deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+		while (!sync->done) {
+			if (!g_cond_wait_until(&sync->cond, &sync->lock, deadline))
+				break;
+		}
+		g_mutex_unlock(&sync->lock);
+		rtsp_unprepare_sync_unref(sync);
+		g_main_context_unref(ctx);
+		return;
+	}
+	if (ctx) g_main_context_unref(ctx);
+	gst_rtsp_media_unprepare(media);
+}
+
+/* Expects g_hub_mutex to be HELD on entry; unlocks g_hub_mutex before blocking teardown. */
 static void stop_branch_internal(struct gst_hub_branch *branch)
 {
-	if (!branch) return;
+	if (!branch) {
+		g_mutex_unlock(&g_hub_mutex);
+		return;
+	}
 
+	bool found = false;
 	if (g_branches == branch) {
 		g_branches = branch->next;
+		found = true;
 	} else {
 		struct gst_hub_branch *prev = g_branches;
 		while (prev && prev->next != branch) prev = prev->next;
-		if (prev) prev->next = branch->next;
+		if (prev) {
+			prev->next = branch->next;
+			found = true;
+		}
 	}
 
 	g_mutex_lock(&branch->lock);
@@ -1466,10 +1566,11 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	}
 
 	g_mutex_unlock(&branch->lock);
+	g_mutex_unlock(&g_hub_mutex);
 
 	if (media_to_unprepare) {
 		g_signal_handlers_disconnect_by_data(media_to_unprepare, branch);
-		gst_rtsp_media_unprepare(media_to_unprepare);
+		unprepare_media_on_rtsp_context(media_to_unprepare);
 		gst_object_unref(media_to_unprepare);
 	}
 
@@ -1489,6 +1590,9 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	if (master_branch) {
 		gst_master_pipeline_detach_branch(pipeline, master_branch);
 	}
+	if (pipeline) {
+		gst_master_pipeline_unref(pipeline);
+	}
 
 	if (tcp_in_q_to_unref) {
 		gst_object_unref(tcp_in_q_to_unref);
@@ -1502,15 +1606,15 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Stopped and destroyed branch '%s'",
 		branch->name ? branch->name : "unnamed");
 
-	hub_branch_unref(branch);
+	if (found)
+		hub_branch_unref(branch);
 }
 
 void gst_render_hub_stop_branch(struct gst_hub_branch *branch)
 {
 	if (!branch) return;
 	g_mutex_lock(&g_hub_mutex);
-	stop_branch_internal(branch);
-	g_mutex_unlock(&g_hub_mutex);
+	stop_branch_internal(branch); /* unlocks g_hub_mutex */
 }
 
 bool gst_render_hub_is_branch_active(const struct gst_hub_branch *branch)
@@ -1535,9 +1639,12 @@ int gst_render_hub_get_branch_client_count(const struct gst_hub_branch *branch)
 
 void gst_render_hub_shutdown(void)
 {
-	g_mutex_lock(&g_hub_mutex);
-	while (g_branches) {
-		stop_branch_internal(g_branches);
+	while (true) {
+		g_mutex_lock(&g_hub_mutex);
+		if (!g_branches) {
+			break;
+		}
+		stop_branch_internal(g_branches); /* unlocks g_hub_mutex */
 	}
 	if (g_rtsp_loop) {
 		g_main_loop_quit(g_rtsp_loop);

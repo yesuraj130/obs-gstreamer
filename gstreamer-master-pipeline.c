@@ -58,14 +58,36 @@ bool gst_master_pipeline_element_available(const char *factory_name)
 	return true;
 }
 
-static bool element_has_property(const char *factory_name, const char *prop_name)
+static bool obj_has_prop(GObjectClass *klass, const char *prop_name)
 {
-	if (!factory_name || !prop_name) return false;
-	GstElement *elem = gst_element_factory_make(factory_name, NULL);
-	if (!elem) return false;
-	GParamSpec *pspec = g_object_class_find_property(G_OBJECT_GET_CLASS(elem), prop_name);
-	gst_object_unref(elem);
-	return pspec != NULL;
+	return klass && prop_name && g_object_class_find_property(klass, prop_name) != NULL;
+}
+
+static bool obj_has_enum_nick(GObjectClass *klass, const char *prop_name, const char *nick)
+{
+	if (!klass || !prop_name || !nick) return false;
+	GParamSpec *pspec = g_object_class_find_property(klass, prop_name);
+	if (!pspec || !G_IS_PARAM_SPEC_ENUM(pspec)) return false;
+	GEnumClass *enum_class = G_PARAM_SPEC_ENUM(pspec)->enum_class;
+	return enum_class && g_enum_get_value_by_nick(enum_class, nick) != NULL;
+}
+
+static bool obj_has_int_value(GObjectClass *klass, const char *prop_name, int val)
+{
+	if (!klass || !prop_name) return false;
+	GParamSpec *pspec = g_object_class_find_property(klass, prop_name);
+	if (!pspec) return false;
+	if (G_IS_PARAM_SPEC_INT(pspec))
+	{
+		GParamSpecInt *ispec = G_PARAM_SPEC_INT(pspec);
+		return val >= ispec->minimum && val <= ispec->maximum;
+	}
+	if (G_IS_PARAM_SPEC_UINT(pspec))
+	{
+		GParamSpecUInt *uspec = G_PARAM_SPEC_UINT(pspec);
+		return val >= 0 && (guint)val >= uspec->minimum && (guint)val <= uspec->maximum;
+	}
+	return false;
 }
 
 static bool caps_use_only_system_memory(const GstCapsFeatures *features)
@@ -406,7 +428,7 @@ static gchar *build_encoder_element_str(const char *enc_name, int gop_size, int 
 	if (g_strcmp0(enc_name, "x264enc") == 0)
 	{
 		g_string_append_printf(str,
-			" tune=zerolatency sliced-threads=false speed-preset=ultrafast bframes=0 key-int-max=%d bitrate=%d",
+			" tune=zerolatency sliced-threads=true speed-preset=ultrafast bframes=0 key-int-max=%d bitrate=%d",
 			gop_size, bitrate_kbps);
 		return g_string_free(str, FALSE);
 	}
@@ -419,43 +441,67 @@ static gchar *build_encoder_element_str(const char *enc_name, int gop_size, int 
 		return g_string_free(str, FALSE);
 	}
 
-	/* Hardware encoders: inspect supported properties dynamically so gst_parse_launch never fails */
-	if (element_has_property(enc_name, "gop-size"))
+	/* Inspect hardware encoder GObjectClass once so gst_parse_launch never fails on missing props/enum nicks */
+	GstElement *elem = gst_element_factory_make(enc_name, NULL);
+	if (!elem)
+		return g_string_free(str, FALSE);
+
+	GObjectClass *klass = G_OBJECT_GET_CLASS(elem);
+
+	if (obj_has_prop(klass, "gop-size"))
 		g_string_append_printf(str, " gop-size=%d", gop_size);
-	else if (element_has_property(enc_name, "keyframe-period"))
+	else if (obj_has_prop(klass, "keyframe-period"))
 		g_string_append_printf(str, " keyframe-period=%d", gop_size);
-	else if (element_has_property(enc_name, "key-int-max"))
+	else if (obj_has_prop(klass, "key-int-max"))
 		g_string_append_printf(str, " key-int-max=%d", gop_size);
 
-	if (element_has_property(enc_name, "bitrate"))
+	if (obj_has_prop(klass, "bitrate"))
 		g_string_append_printf(str, " bitrate=%d", bitrate_kbps);
 
-	if (element_has_property(enc_name, "rate-control"))
+	if (obj_has_enum_nick(klass, "rate-control", "cbr"))
 		g_string_append(str, " rate-control=cbr");
-	else if (element_has_property(enc_name, "rc-mode"))
+	else if (obj_has_enum_nick(klass, "rc-mode", "cbr"))
 		g_string_append(str, " rc-mode=cbr");
 
-	if (element_has_property(enc_name, "bframes"))
+	if (obj_has_prop(klass, "bframes"))
 		g_string_append(str, " bframes=0");
-	else if (element_has_property(enc_name, "b-frames"))
+	else if (obj_has_prop(klass, "b-frames"))
 		g_string_append(str, " b-frames=0");
+	else if (obj_has_prop(klass, "max-bframes"))
+		g_string_append(str, " max-bframes=0");
 
-	if (element_has_property(enc_name, "rc-lookahead"))
+	if (obj_has_prop(klass, "rc-lookahead"))
 		g_string_append(str, " rc-lookahead=0");
 
-	if (element_has_property(enc_name, "low-latency"))
+	if (obj_has_prop(klass, "low-latency"))
 		g_string_append(str, " low-latency=true");
 
-	if (element_has_property(enc_name, "zerolatency"))
+	if (obj_has_prop(klass, "zerolatency"))
 		g_string_append(str, " zerolatency=true");
 
-	if (element_has_property(enc_name, "target-usage"))
+	/* Force zero frame-buffering queue on Intel QSV (default async-depth=4 adds 4 frames of latency) */
+	if (obj_has_int_value(klass, "async-depth", 1))
+		g_string_append(str, " async-depth=1");
+
+	/* Prefer ultra-low-latency tuning/preset on NVENC when enum nicks exist */
+	if (g_str_has_prefix(enc_name, "nv"))
+	{
+		if (obj_has_enum_nick(klass, "tune", "ultra-low-latency"))
+			g_string_append(str, " tune=ultra-low-latency");
+		if (obj_has_enum_nick(klass, "preset", "low-latency-hp"))
+			g_string_append(str, " preset=low-latency-hp");
+		else if (obj_has_enum_nick(klass, "preset", "p1"))
+			g_string_append(str, " preset=p1");
+	}
+
+	if (obj_has_prop(klass, "target-usage"))
 		g_string_append(str, " target-usage=6");
 
 	/* AMF encoders already have b-frames=0 and rc-lookahead=0 set above if supported;
 	 * avoid forcing usage=ultra-low-latency as older AMD APUs (VCE 1/2/3) return
 	 * AMF_NOT_SUPPORTED and fail caps negotiation (-4). */
 
+	gst_object_unref(elem);
 	return g_string_free(str, FALSE);
 }
 
@@ -479,7 +525,8 @@ static gst_master_branch_t *find_owning_branch_locked(gst_master_pipeline_t *hub
 		for (guint i = 0; i < hub->branches->len; i++)
 		{
 			gst_master_branch_t *b = g_ptr_array_index(hub->branches, i);
-			if (b && b->bin && GST_OBJECT(b->bin) == cur)
+			if (b && ((b->bin && GST_OBJECT(b->bin) == cur) ||
+			          (b->aux_element && GST_OBJECT(b->aux_element) == cur)))
 			{
 				found = b;
 				break;
@@ -671,12 +718,6 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 		if (err) g_error_free(err);
 		g_free(debug_info);
 		g_atomic_int_set(&hub->pipeline_failed, 1);
-#if HAVE_GST_D3D11
-		g_atomic_int_set(&hub->d3d11_slot.in_use, 0);
-#endif
-#if HAVE_GST_GL
-		g_atomic_int_set(&hub->gl_slot.in_use, 0);
-#endif
 	}
 	else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS)
 	{
@@ -702,7 +743,7 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 		gchar *debug_info = NULL;
 		gst_message_parse_warning(msg, &err, &debug_info);
 		blog(LOG_WARNING, "[obs-gstreamer-master] Pipeline warning from '%s': %s (debug: %s)",
-			GST_ELEMENT_NAME(GST_MESSAGE_SRC(msg)),
+			GST_MESSAGE_SRC(msg) ? GST_ELEMENT_NAME(GST_MESSAGE_SRC(msg)) : "unknown",
 			err ? err->message : "unknown",
 			debug_info ? debug_info : "none");
 		if (err) g_error_free(err);
@@ -1076,17 +1117,19 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 			hub->appsrc_format = (obs_fmt == GST_VIDEO_FORMAT_RGBA) ? GST_VIDEO_FORMAT_RGBA : GST_VIDEO_FORMAT_BGRA;
 			pipe_desc = g_strdup_printf(
 				"appsrc name=hub_appsrc is-live=true format=GST_FORMAT_TIME do-timestamp=false min-latency=0 max-latency=0 "
+				"max-buffers=1 leaky-type=downstream "
 				"caps=\"video/x-raw(memory:D3D11Memory), width=%u, height=%u, "
-				"format=%s, framerate=%u/%u\" ! "
-				"d3d11convert ! video/x-raw(memory:D3D11Memory), format=NV12 ! "
+				"format=%s, framerate=%u/%u, colorimetry=%s\" ! "
+				"d3d11convert ! video/x-raw(memory:D3D11Memory), format=NV12, colorimetry=%s ! "
 				"%s ! %s ! "
 				"%s, stream-format=byte-stream, alignment=au ! "
 				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
 				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height,
 				gst_video_format_to_string(hub->appsrc_format),
-				hub->fps_num, hub->fps_den,
+				hub->fps_num, hub->fps_den, hub->colorimetry_str,
+				hub->colorimetry_str,
 				enc_str, parse_elem, caps_elem);
 			g_free(enc_str);
 			goto launch_pipeline;
@@ -1102,13 +1145,14 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 			hub->gl_rgb_pipeline = true;
 			pipe_desc = g_strdup_printf(
 				"appsrc name=hub_appsrc is-live=true format=GST_FORMAT_TIME do-timestamp=false min-latency=0 max-latency=0 "
+				"max-buffers=1 leaky-type=downstream "
 				"caps=\"video/x-raw(memory:GLMemory), width=%u, height=%u, "
 				"format=RGBA, framerate=%u/%u, texture-target=2D, colorimetry=%s\" ! "
 				"glcolorconvert ! video/x-raw(memory:GLMemory), format=NV12, texture-target=2D, colorimetry=%s ! "
 				"%s ! %s ! "
 				"%s, stream-format=byte-stream, alignment=au ! "
 				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
 				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height, hub->fps_num, hub->fps_den, hub->colorimetry_str,
 				hub->colorimetry_str, enc_str, parse_elem, caps_elem);
@@ -1128,7 +1172,7 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"caps=\"video/x-raw, width=%u, height=%u, format=NV12, framerate=%u/%u, colorimetry=%s\" ! "
 				"%s ! %s ! %s, stream-format=byte-stream, alignment=au ! "
 				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
 				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height, hub->fps_num, hub->fps_den, hub->colorimetry_str,
 				enc_str, parse_elem, caps_elem);
@@ -1142,7 +1186,7 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"videoconvert ! video/x-raw, format=NV12, colorimetry=%s ! "
 				"%s ! %s ! %s, stream-format=byte-stream, alignment=au ! "
 				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
 				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height, gst_video_format_to_string(hub->appsrc_format),
 				hub->fps_num, hub->fps_den, hub->colorimetry_str, hub->colorimetry_str,
@@ -1227,9 +1271,14 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 	if (!hub)
 		return 0;
 
-	GstState cur_state = GST_STATE_NULL;
-	if (hub->pipe)
-		gst_element_get_state(hub->pipe, &cur_state, NULL, 0);
+	bool anchored = (g_atomic_int_get(&hub->has_first_pts_atomic) != 0);
+	GstState cur_state = GST_STATE_PLAYING;
+	if (!anchored)
+	{
+		cur_state = GST_STATE_NULL;
+		if (hub->pipe)
+			gst_element_get_state(hub->pipe, &cur_state, NULL, 0);
+	}
 
 	GstClockTime running = hub->pipe
 		? gst_element_get_current_running_time(hub->pipe)
@@ -1237,6 +1286,7 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 	if (!GST_CLOCK_TIME_IS_VALID(running))
 		running = 0;
 
+	bool fire_startup_keyframe = false;
 	g_mutex_lock(&hub->pts_mutex);
 	uint64_t out_pts = 0;
 
@@ -1246,10 +1296,13 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 		if (cur_state == GST_STATE_PLAYING)
 		{
 			hub->has_first_pts = true;
+			g_atomic_int_set(&hub->has_first_pts_atomic, 1);
 			hub->first_obs_pts = raw_obs_pts;
 			hub->gst_base_running_time = running;
 			out_pts = running;
 			hub->last_pts = out_pts;
+			if (g_atomic_int_compare_and_exchange(&hub->need_startup_keyframe, 1, 0))
+				fire_startup_keyframe = true;
 		}
 		else
 		{
@@ -1281,6 +1334,8 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 	}
 
 	g_mutex_unlock(&hub->pts_mutex);
+	if (fire_startup_keyframe)
+		gst_master_pipeline_request_keyframe(hub);
 	return out_pts;
 }
 
@@ -1322,19 +1377,30 @@ static void d3d11_texture_slot_release_notify(gpointer user_data)
 static void destroy_d3d11_texture_slot(gst_master_pipeline_t *hub)
 {
 	if (!hub) return;
-	gst_d3d11_texture_slot_t *slot = &hub->d3d11_slot;
-	if (slot->gst_texture && slot->gst_texture != slot->texture)
+	for (int i = 0; i < GST_MASTER_MAX_GPU_SLOTS; i++)
 	{
-		ID3D11Texture2D_Release(slot->gst_texture);
-		slot->gst_texture = NULL;
+		gst_d3d11_texture_slot_t *slot = &hub->d3d11_slots[i];
+		if (slot->gst_texture && slot->gst_texture != slot->texture)
+		{
+			ID3D11Texture2D_Release(slot->gst_texture);
+			slot->gst_texture = NULL;
+		}
+		if (slot->texture)
+		{
+			ID3D11Texture2D_Release(slot->texture);
+			slot->texture = NULL;
+		}
+		slot->shared_handle = NULL;
+		g_atomic_int_set(&slot->in_use, 0);
 	}
-	if (slot->texture)
+	if (hub->d3d11_allocator)
 	{
-		ID3D11Texture2D_Release(slot->texture);
-		slot->texture = NULL;
+		gst_object_unref(hub->d3d11_allocator);
+		hub->d3d11_allocator = NULL;
 	}
-	slot->shared_handle = NULL;
-	g_atomic_int_set(&slot->in_use, 0);
+	hub->d3d11_info_valid = false;
+	hub->d3d11_slot_count = 0;
+	hub->d3d11_slot_cursor = 0;
 	hub->d3d11_texture_ready = false;
 }
 
@@ -1350,11 +1416,14 @@ static bool init_d3d11_texture_slot(gst_master_pipeline_t *hub)
 	obs_leave_graphics();
 	if (!obs_device) return false;
 
+	int target_slots = hub->gpu_buffer_slots;
+	if (target_slots < 1) target_slots = GST_MASTER_DEFAULT_GPU_SLOTS;
+	if (target_slots > GST_MASTER_MAX_GPU_SLOTS) target_slots = GST_MASTER_MAX_GPU_SLOTS;
+
 	DXGI_FORMAT tex_dxgi_format = (hub->appsrc_format == GST_VIDEO_FORMAT_RGBA)
 		? DXGI_FORMAT_R8G8B8A8_UNORM
 		: DXGI_FORMAT_B8G8R8A8_UNORM;
 
-	gst_d3d11_texture_slot_t *slot = &hub->d3d11_slot;
 	D3D11_TEXTURE2D_DESC tex_desc = {0};
 	tex_desc.Width = hub->width;
 	tex_desc.Height = hub->height;
@@ -1367,55 +1436,85 @@ static bool init_d3d11_texture_slot(gst_master_pipeline_t *hub)
 	if (hub->d3d11_native_device)
 		tex_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
-	HRESULT hr = ID3D11Device_CreateTexture2D(obs_device, &tex_desc, NULL, &slot->texture);
-	if (FAILED(hr))
+	int created = 0;
+	for (int i = 0; i < target_slots; i++)
 	{
-		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to create D3D11 texture slot (format=%d): 0x%08lx",
-			(int)tex_dxgi_format, (unsigned long)hr);
+		gst_d3d11_texture_slot_t *slot = &hub->d3d11_slots[i];
+		HRESULT hr = ID3D11Device_CreateTexture2D(obs_device, &tex_desc, NULL, &slot->texture);
+		if (FAILED(hr))
+		{
+			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to create D3D11 texture slot %d (format=%d): 0x%08lx",
+				i, (int)tex_dxgi_format, (unsigned long)hr);
+			break;
+		}
+
+		if (hub->d3d11_native_device)
+		{
+			IDXGIResource *dxgi_res = NULL;
+			HRESULT hr_res = ID3D11Texture2D_QueryInterface(slot->texture, &IID_IDXGIResource, (void **)&dxgi_res);
+			if (SUCCEEDED(hr_res) && dxgi_res)
+			{
+				IDXGIResource_GetSharedHandle(dxgi_res, &slot->shared_handle);
+				IDXGIResource_Release(dxgi_res);
+			}
+			if (!slot->shared_handle)
+			{
+				blog(LOG_ERROR, "[obs-gstreamer-master] Failed to query shared handle for D3D11 texture slot %d (hr=0x%08lx)",
+					i, (unsigned long)hr_res);
+				ID3D11Texture2D_Release(slot->texture);
+				slot->texture = NULL;
+				break;
+			}
+			hr = ID3D11Device_OpenSharedResource(hub->d3d11_native_device, slot->shared_handle,
+				&gst_IID_ID3D11Texture2D, (void **)&slot->gst_texture);
+			if (FAILED(hr) || !slot->gst_texture)
+			{
+				blog(LOG_ERROR, "[obs-gstreamer-master] Failed to open shared texture slot %d on GStreamer device: 0x%08lx",
+					i, (unsigned long)hr);
+				slot->gst_texture = NULL;
+				slot->shared_handle = NULL;
+				ID3D11Texture2D_Release(slot->texture);
+				slot->texture = NULL;
+				break;
+			}
+		}
+		else
+		{
+			slot->gst_texture = slot->texture;
+			ID3D11Texture2D_AddRef(slot->gst_texture);
+		}
+
+		g_atomic_int_set(&slot->in_use, 0);
+		created++;
+	}
+
+	if (created == 0)
+	{
+		destroy_d3d11_texture_slot(hub);
 		return false;
 	}
 
-	if (hub->d3d11_native_device)
+	if (!gst_video_info_set_format(&hub->d3d11_video_info, hub->appsrc_format, hub->width, hub->height))
 	{
-		IDXGIResource *dxgi_res = NULL;
-		HRESULT hr_res = ID3D11Texture2D_QueryInterface(slot->texture, &IID_IDXGIResource, (void **)&dxgi_res);
-		if (SUCCEEDED(hr_res) && dxgi_res)
-		{
-			IDXGIResource_GetSharedHandle(dxgi_res, &slot->shared_handle);
-			IDXGIResource_Release(dxgi_res);
-		}
-		if (!slot->shared_handle)
-		{
-			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to query shared handle for D3D11 texture slot (hr=0x%08lx)",
-				(unsigned long)hr_res);
-			ID3D11Texture2D_Release(slot->texture);
-			slot->texture = NULL;
-			return false;
-		}
-		hr = ID3D11Device_OpenSharedResource(hub->d3d11_native_device, slot->shared_handle,
-			&gst_IID_ID3D11Texture2D, (void **)&slot->gst_texture);
-		if (FAILED(hr) || !slot->gst_texture)
-		{
-			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to open shared texture slot on GStreamer device: 0x%08lx",
-				(unsigned long)hr);
-			slot->gst_texture = NULL;
-			slot->shared_handle = NULL;
-			ID3D11Texture2D_Release(slot->texture);
-			slot->texture = NULL;
-			return false;
-		}
+		destroy_d3d11_texture_slot(hub);
+		return false;
 	}
-	else
+	hub->d3d11_info_valid = true;
+
+	gst_d3d11_memory_init_once();
+	hub->d3d11_allocator = gst_allocator_find(GST_D3D11_MEMORY_NAME);
+	if (!hub->d3d11_allocator)
 	{
-		slot->gst_texture = slot->texture;
-		ID3D11Texture2D_AddRef(slot->gst_texture);
+		blog(LOG_ERROR, "[obs-gstreamer-master] GStreamer D3D11 allocator is unavailable");
+		destroy_d3d11_texture_slot(hub);
+		return false;
 	}
 
-	g_atomic_int_set(&slot->in_use, 0);
-
+	hub->d3d11_slot_count = created;
+	hub->d3d11_slot_cursor = 0;
 	hub->d3d11_texture_ready = true;
-	blog(LOG_INFO, "[obs-gstreamer-master] Initialized D3D11 zero-copy direct texture slot (appsrc_format=%s)",
-		gst_video_format_to_string(hub->appsrc_format));
+	blog(LOG_INFO, "[obs-gstreamer-master] Initialized %d D3D11 zero-copy direct texture slot(s) (requested=%d, appsrc_format=%s)",
+		created, target_slots, gst_video_format_to_string(hub->appsrc_format));
 	return true;
 }
 
@@ -1442,22 +1541,31 @@ static bool push_d3d11_texture(gst_master_pipeline_t *hub, gs_texture_t *texture
 	if (!hub->d3d11_texture_ready && !init_d3d11_texture_slot(hub))
 		return false;
 
-	gst_d3d11_texture_slot_t *slot = &hub->d3d11_slot;
+	gst_d3d11_texture_slot_t *slot = NULL;
+	int count = hub->d3d11_slot_count;
+	for (int attempt = 0; attempt < count; attempt++)
+	{
+		int idx = (int)((hub->d3d11_slot_cursor + (uint32_t)attempt) % (uint32_t)count);
+		if (g_atomic_int_compare_and_exchange(&hub->d3d11_slots[idx].in_use, 0, 1))
+		{
+			slot = &hub->d3d11_slots[idx];
+			hub->d3d11_slot_cursor = (uint32_t)((idx + 1) % count);
+			break;
+		}
+	}
 
-	/* Strict Direct Processing: If encoder is busy, drop frame immediately */
-	if (g_atomic_int_get(&slot->in_use) != 0)
+	/* If all texture slots are busy, drop frame immediately without stalling OBS render thread */
+	if (!slot)
 	{
 		hub->texture_drop_count++;
 		uint64_t drops = hub->texture_drop_count;
 		if (drops == 1 || drops % 120 == 0)
 		{
-			blog(LOG_WARNING, "[obs-gstreamer-master] Encoder busy: dropped D3D11 frame #%" PRIu64 " (slot in use, total drops: %" PRIu64 ")",
-				hub->texture_push_count + 1, drops);
+			blog(LOG_WARNING, "[obs-gstreamer-master] Encoder busy: dropped D3D11 frame #%" PRIu64 " (all %d slot(s) in use, total drops: %" PRIu64 ")",
+				hub->texture_push_count + 1, count, drops);
 		}
 		return true;
 	}
-
-	g_atomic_int_set(&slot->in_use, 1);
 
 	ID3D11Texture2D *d3d_texture = (ID3D11Texture2D *)gs_texture_get_obj(texture);
 	if (!d3d_texture)
@@ -1486,28 +1594,18 @@ static bool push_d3d11_texture(gst_master_pipeline_t *hub, gs_texture_t *texture
 		return false;
 	}
 
-	GstVideoInfo info;
-	if (!gst_video_info_set_format(&info, hub->appsrc_format, width, height))
+	if (!hub->d3d11_info_valid || !hub->d3d11_allocator)
 	{
 		g_atomic_int_set(&slot->in_use, 0);
 		return false;
 	}
 
-	gst_d3d11_memory_init_once();
-	GstAllocator *allocator = gst_allocator_find(GST_D3D11_MEMORY_NAME);
-	if (!allocator)
-	{
-		g_atomic_int_set(&slot->in_use, 0);
-		blog(LOG_ERROR, "[obs-gstreamer-master] GStreamer D3D11 allocator is unavailable");
-		return false;
-	}
-
+	const GstVideoInfo *info = &hub->d3d11_video_info;
 	ID3D11Texture2D *push_tex = (slot->gst_texture) ? slot->gst_texture : slot->texture;
 	ID3D11Texture2D_AddRef(push_tex);
 	GstMemory *memory = gst_d3d11_allocator_alloc_wrapped(
-		GST_D3D11_ALLOCATOR(allocator), hub->d3d11_device, push_tex,
-		GST_VIDEO_INFO_SIZE(&info), slot, d3d11_texture_slot_release_notify);
-	gst_object_unref(allocator);
+		GST_D3D11_ALLOCATOR(hub->d3d11_allocator), hub->d3d11_device, push_tex,
+		GST_VIDEO_INFO_SIZE(info), slot, d3d11_texture_slot_release_notify);
 	if (!memory)
 	{
 		ID3D11Texture2D_Release(push_tex);
@@ -1526,20 +1624,20 @@ static bool push_d3d11_texture(gst_master_pipeline_t *hub, gs_texture_t *texture
 
 	gsize offsets[GST_VIDEO_MAX_PLANES] = {0};
 	gint strides[GST_VIDEO_MAX_PLANES] = {0};
-	for (guint plane = 0; plane < GST_VIDEO_INFO_N_PLANES(&info); plane++)
+	for (guint plane = 0; plane < GST_VIDEO_INFO_N_PLANES(info); plane++)
 	{
-		offsets[plane] = GST_VIDEO_INFO_PLANE_OFFSET(&info, plane);
-		strides[plane] = GST_VIDEO_INFO_PLANE_STRIDE(&info, plane);
+		offsets[plane] = GST_VIDEO_INFO_PLANE_OFFSET(info, plane);
+		strides[plane] = GST_VIDEO_INFO_PLANE_STRIDE(info, plane);
 	}
 	if (!gst_buffer_add_video_meta_full(buffer, GST_VIDEO_FRAME_FLAG_NONE, hub->appsrc_format, width, height,
-		GST_VIDEO_INFO_N_PLANES(&info), offsets, strides))
+		GST_VIDEO_INFO_N_PLANES(info), offsets, strides))
 	{
 		gst_buffer_unref(buffer);
 		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to attach video metadata to D3D11 frame");
 		return false;
 	}
 
-	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
+	uint64_t duration = hub->cached_frame_duration;
 	GstClockTime buf_pts = compute_pipeline_pts(hub, pts, duration);
 	GST_BUFFER_PTS(buffer) = buf_pts;
 	GST_BUFFER_DTS(buffer) = buf_pts;
@@ -1558,10 +1656,10 @@ static bool push_d3d11_texture(gst_master_pipeline_t *hub, gs_texture_t *texture
 	if (frame_number == 1 || frame_number % 300 == 0)
 	{
 		blog(LOG_INFO, "[obs-gstreamer-master] D3D11 zero-copy frame #%" PRIu64
-			" pushed (%ux%u, format=%s, drops=%" PRIu64 ")",
+			" pushed (%ux%u, format=%s, slots=%d, drops=%" PRIu64 ")",
 			frame_number, width, height,
 			gst_video_format_to_string(hub->appsrc_format),
-			hub->texture_drop_count);
+			count, hub->texture_drop_count);
 	}
 	return true;
 }
@@ -1577,27 +1675,60 @@ static void gl_texture_release_notify(gpointer user_data)
 static void destroy_gl_texture_slot(gst_master_pipeline_t *hub)
 {
 	if (!hub) return;
-	gst_gl_texture_slot_t *slot = &hub->gl_slot;
-	if (hub->gl_context && (slot->read_fbo || slot->draw_fbo || slot->texture))
+	bool need_gl_cleanup = false;
+	for (int i = 0; i < GST_MASTER_MAX_GPU_SLOTS; i++)
+	{
+		gst_gl_texture_slot_t *slot = &hub->gl_slots[i];
+		if (slot->read_fbo || slot->draw_fbo || slot->texture)
+		{
+			need_gl_cleanup = true;
+			break;
+		}
+	}
+	if (hub->gl_context && need_gl_cleanup)
 	{
 		obs_enter_graphics();
 		GstGLFuncs *gl = (gs_get_device_type() == GS_DEVICE_OPENGL) ? hub->gl_context->gl_vtable : NULL;
-		if (gl)
+		for (int i = 0; i < GST_MASTER_MAX_GPU_SLOTS; i++)
 		{
-			if (slot->read_fbo) { gl->DeleteFramebuffers(1, &slot->read_fbo); slot->read_fbo = 0; }
-			if (slot->draw_fbo) { gl->DeleteFramebuffers(1, &slot->draw_fbo); slot->draw_fbo = 0; }
-			if (slot->texture) { gl->DeleteTextures(1, &slot->texture); slot->texture = 0; }
-		}
-		else
-		{
-			slot->read_fbo = 0;
-			slot->draw_fbo = 0;
-			slot->texture = 0;
+			gst_gl_texture_slot_t *slot = &hub->gl_slots[i];
+			if (gl)
+			{
+				if (slot->read_fbo) { gl->DeleteFramebuffers(1, &slot->read_fbo); slot->read_fbo = 0; }
+				if (slot->draw_fbo) { gl->DeleteFramebuffers(1, &slot->draw_fbo); slot->draw_fbo = 0; }
+				if (slot->texture) { gl->DeleteTextures(1, &slot->texture); slot->texture = 0; }
+			}
+			else
+			{
+				slot->read_fbo = 0;
+				slot->draw_fbo = 0;
+				slot->texture = 0;
+			}
+			slot->read_attachment_texture = 0;
+			g_atomic_int_set(&slot->in_use, 0);
 		}
 		obs_leave_graphics();
 	}
-	slot->read_attachment_texture = 0;
-	g_atomic_int_set(&slot->in_use, 0);
+	else
+	{
+		for (int i = 0; i < GST_MASTER_MAX_GPU_SLOTS; i++)
+		{
+			gst_gl_texture_slot_t *slot = &hub->gl_slots[i];
+			slot->read_fbo = 0;
+			slot->draw_fbo = 0;
+			slot->texture = 0;
+			slot->read_attachment_texture = 0;
+			g_atomic_int_set(&slot->in_use, 0);
+		}
+	}
+	if (hub->gl_allocator)
+	{
+		gst_object_unref(hub->gl_allocator);
+		hub->gl_allocator = NULL;
+	}
+	hub->gl_info_valid = false;
+	hub->gl_slot_count = 0;
+	hub->gl_slot_cursor = 0;
 	hub->gl_texture_ready = false;
 }
 
@@ -1610,45 +1741,84 @@ static bool init_gl_texture_slot(gst_master_pipeline_t *hub)
 	GstGLFuncs *gl = hub->gl_context->gl_vtable;
 	if (!gl) return false;
 
-	gst_gl_texture_slot_t *slot = &hub->gl_slot;
+	int target_slots = hub->gpu_buffer_slots;
+	if (target_slots < 1) target_slots = GST_MASTER_DEFAULT_GPU_SLOTS;
+	if (target_slots > GST_MASTER_MAX_GPU_SLOTS) target_slots = GST_MASTER_MAX_GPU_SLOTS;
+
 	GLint previous_texture = 0;
 	GLint previous_read_fbo = 0;
 	GLint previous_draw_fbo = 0;
 	gl->GetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
 	gl->GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read_fbo);
 	gl->GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_draw_fbo);
-	gl->GenTextures(1, &slot->texture);
-	gl->BindTexture(GL_TEXTURE_2D, slot->texture);
-	gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hub->width, hub->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-	gl->GenFramebuffers(1, &slot->read_fbo);
-	gl->GenFramebuffers(1, &slot->draw_fbo);
-	if (slot->draw_fbo && slot->texture) {
-		gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->draw_fbo);
-		gl->FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-			GL_TEXTURE_2D, slot->texture, 0);
+
+	int created = 0;
+	for (int i = 0; i < target_slots; i++)
+	{
+		gst_gl_texture_slot_t *slot = &hub->gl_slots[i];
+		gl->GenTextures(1, &slot->texture);
+		gl->BindTexture(GL_TEXTURE_2D, slot->texture);
+		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hub->width, hub->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		gl->GenFramebuffers(1, &slot->read_fbo);
+		gl->GenFramebuffers(1, &slot->draw_fbo);
+		if (slot->draw_fbo && slot->texture) {
+			gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->draw_fbo);
+			gl->FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+				GL_TEXTURE_2D, slot->texture, 0);
+		}
+		GLenum draw_status = slot->draw_fbo
+			? gl->CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)
+			: 0;
+		if (!slot->texture || !slot->read_fbo || !slot->draw_fbo ||
+		    draw_status != GL_FRAMEBUFFER_COMPLETE || gl->GetError() != GL_NO_ERROR)
+		{
+			if (slot->read_fbo) { gl->DeleteFramebuffers(1, &slot->read_fbo); slot->read_fbo = 0; }
+			if (slot->draw_fbo) { gl->DeleteFramebuffers(1, &slot->draw_fbo); slot->draw_fbo = 0; }
+			if (slot->texture) { gl->DeleteTextures(1, &slot->texture); slot->texture = 0; }
+			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to allocate OpenGL RGB texture slot %d", i);
+			break;
+		}
+		slot->read_attachment_texture = 0;
+		g_atomic_int_set(&slot->in_use, 0);
+		created++;
 	}
-	GLenum draw_status = slot->draw_fbo
-		? gl->CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)
-		: 0;
+
 	gl->BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous_read_fbo);
 	gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previous_draw_fbo);
 	gl->BindTexture(GL_TEXTURE_2D, (GLuint)previous_texture);
 
-	if (!slot->texture || !slot->read_fbo || !slot->draw_fbo ||
-	    draw_status != GL_FRAMEBUFFER_COMPLETE || gl->GetError() != GL_NO_ERROR)
+	if (created == 0)
 	{
 		destroy_gl_texture_slot(hub);
-		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to allocate OpenGL RGB texture slot");
 		return false;
 	}
 
-	g_atomic_int_set(&slot->in_use, 0);
+	if (!gst_video_info_set_format(&hub->gl_video_info, GST_VIDEO_FORMAT_RGBA, hub->width, hub->height))
+	{
+		destroy_gl_texture_slot(hub);
+		return false;
+	}
+	hub->gl_info_valid = true;
+
+	gst_gl_memory_init_once();
+	GstGLMemoryAllocator *allocator = gst_gl_memory_allocator_get_default(hub->gl_context);
+	if (!allocator)
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-master] GStreamer GLMemory allocator is unavailable");
+		destroy_gl_texture_slot(hub);
+		return false;
+	}
+	hub->gl_allocator = GST_ALLOCATOR(allocator);
+
+	hub->gl_slot_count = created;
+	hub->gl_slot_cursor = 0;
 	hub->gl_texture_ready = true;
-	blog(LOG_INFO, "[obs-gstreamer-master] Initialized OpenGL RGB texture slot for GstGLMemory");
+	blog(LOG_INFO, "[obs-gstreamer-master] Initialized %d OpenGL RGB texture slot(s) for GstGLMemory (requested=%d)",
+		created, target_slots);
 	return true;
 }
 
@@ -1672,22 +1842,31 @@ static bool push_gl_texture(gst_master_pipeline_t *hub, gs_texture_t *texture, u
 	if (!hub->gl_texture_ready && !init_gl_texture_slot(hub))
 		return false;
 
-	gst_gl_texture_slot_t *slot = &hub->gl_slot;
+	gst_gl_texture_slot_t *slot = NULL;
+	int count = hub->gl_slot_count;
+	for (int attempt = 0; attempt < count; attempt++)
+	{
+		int idx = (int)((hub->gl_slot_cursor + (uint32_t)attempt) % (uint32_t)count);
+		if (g_atomic_int_compare_and_exchange(&hub->gl_slots[idx].in_use, 0, 1))
+		{
+			slot = &hub->gl_slots[idx];
+			hub->gl_slot_cursor = (uint32_t)((idx + 1) % count);
+			break;
+		}
+	}
 
-	/* Strict Direct Processing: If encoder is busy, drop frame immediately */
-	if (g_atomic_int_get(&slot->in_use) != 0)
+	/* If all texture slots are busy, drop frame immediately without stalling OBS render thread */
+	if (!slot)
 	{
 		hub->texture_drop_count++;
 		uint64_t drops = hub->texture_drop_count;
 		if (drops == 1 || drops % 120 == 0)
 		{
-			blog(LOG_WARNING, "[obs-gstreamer-master] Encoder busy: dropped OpenGL frame #%" PRIu64 " (slot in use, total drops: %" PRIu64 ")",
-				hub->texture_push_count + 1, drops);
+			blog(LOG_WARNING, "[obs-gstreamer-master] Encoder busy: dropped OpenGL frame #%" PRIu64 " (all %d slot(s) in use, total drops: %" PRIu64 ")",
+				hub->texture_push_count + 1, count, drops);
 		}
 		return true;
 	}
-
-	g_atomic_int_set(&slot->in_use, 1);
 
 	const guint *tex_ptr = (const guint *)gs_texture_get_obj(texture);
 	if (!tex_ptr || *tex_ptr == 0)
@@ -1721,41 +1900,23 @@ static bool push_gl_texture(gst_master_pipeline_t *hub, gs_texture_t *texture, u
 	gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->draw_fbo);
 	gl->BlitFramebuffer(0, (GLint)height, (GLint)width, 0,
 		0, 0, (GLint)width, (GLint)height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-	GLenum copy_error = gl->GetError();
 	gl->BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous_read_fbo);
 	gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previous_draw_fbo);
-	if (copy_error != GL_NO_ERROR)
-	{
-		g_atomic_int_set(&slot->in_use, 0);
-		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to copy OBS texture into the owned OpenGL slot: 0x%04x",
-			(unsigned int)copy_error);
-		return false;
-	}
 	gl->Flush();
 
-	GstVideoInfo info;
-	if (!gst_video_info_set_format(&info, GST_VIDEO_FORMAT_RGBA, width, height))
+	if (!hub->gl_info_valid || !hub->gl_allocator)
 	{
 		g_atomic_int_set(&slot->in_use, 0);
 		return false;
 	}
 
-	gst_gl_memory_init_once();
-	GstGLMemoryAllocator *allocator = gst_gl_memory_allocator_get_default(hub->gl_context);
-	if (!allocator)
-	{
-		g_atomic_int_set(&slot->in_use, 0);
-		blog(LOG_ERROR, "[obs-gstreamer-master] GStreamer GLMemory allocator is unavailable");
-		return false;
-	}
-
+	GstVideoInfo *info = &hub->gl_video_info;
 	GstGLVideoAllocationParams *params = gst_gl_video_allocation_params_new_wrapped_texture(
-		hub->gl_context, NULL, &info, 0, NULL,
+		hub->gl_context, NULL, info, 0, NULL,
 		GST_GL_TEXTURE_TARGET_2D, GST_GL_RGBA8, slot->texture, slot, gl_texture_release_notify);
 	GstGLBaseMemory *gl_mem = gst_gl_base_memory_alloc(
-		GST_GL_BASE_MEMORY_ALLOCATOR(allocator), (GstGLAllocationParams *)params);
+		GST_GL_BASE_MEMORY_ALLOCATOR(hub->gl_allocator), (GstGLAllocationParams *)params);
 	gst_gl_allocation_params_free((GstGLAllocationParams *)params);
-	gst_object_unref(allocator);
 
 	if (!gl_mem)
 	{
@@ -1774,8 +1935,8 @@ static bool push_gl_texture(gst_master_pipeline_t *hub, gs_texture_t *texture, u
 
 	gsize offsets[GST_VIDEO_MAX_PLANES] = {0};
 	gint strides[GST_VIDEO_MAX_PLANES] = {0};
-	offsets[0] = GST_VIDEO_INFO_PLANE_OFFSET(&info, 0);
-	strides[0] = GST_VIDEO_INFO_PLANE_STRIDE(&info, 0);
+	offsets[0] = GST_VIDEO_INFO_PLANE_OFFSET(info, 0);
+	strides[0] = GST_VIDEO_INFO_PLANE_STRIDE(info, 0);
 	if (!gst_buffer_add_video_meta_full(buffer, GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_FORMAT_RGBA, width, height,
 		1, offsets, strides))
 	{
@@ -1792,7 +1953,7 @@ static bool push_gl_texture(gst_master_pipeline_t *hub, gs_texture_t *texture, u
 	}
 	gst_gl_sync_meta_set_sync_point(sync_meta, hub->gl_context);
 
-	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
+	uint64_t duration = hub->cached_frame_duration;
 	GstClockTime buf_pts = compute_pipeline_pts(hub, pts, duration);
 	GST_BUFFER_PTS(buffer) = buf_pts;
 	GST_BUFFER_DTS(buffer) = buf_pts;
@@ -1811,8 +1972,8 @@ static bool push_gl_texture(gst_master_pipeline_t *hub, gs_texture_t *texture, u
 	if (frame_number == 1 || frame_number % 300 == 0)
 	{
 		blog(LOG_INFO, "[obs-gstreamer-master] OpenGL RGB texture frame #%" PRIu64
-			" copied and pushed for GStreamer conversion (%ux%u, drops=%" PRIu64 ")",
-			frame_number, width, height, hub->texture_drop_count);
+			" copied and pushed for GStreamer conversion (%ux%u, slots=%d, drops=%" PRIu64 ")",
+			frame_number, width, height, count, hub->texture_drop_count);
 	}
 	return true;
 }
@@ -1910,33 +2071,77 @@ void gst_master_pipeline_push_texture(gst_master_pipeline_t *hub, void *gpu_hand
 	uint32_t copy_h = tex_h < hub->height ? tex_h : hub->height;
 	size_t row_bytes = (size_t)hub->width * 4;
 	size_t total_size = row_bytes * hub->height;
-	GstBuffer *rgba_buf = gst_buffer_new_allocate(NULL, total_size, NULL);
-	GstMapInfo rgba_map;
-	if (!rgba_buf || !gst_buffer_map(rgba_buf, &rgba_map, GST_MAP_WRITE))
+
+	gstreamer_cpu_frame_slot_t *slot = (gstreamer_cpu_frame_slot_t *)hub->cpu_frame_slot;
+	if (!slot || slot->size != total_size)
 	{
-		if (rgba_buf) gst_buffer_unref(rgba_buf);
-		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to allocate or map RGBA staging buffer");
+		gstreamer_cpu_frame_slot_t *new_slot = gstreamer_cpu_frame_slot_create(total_size);
+		if (!new_slot)
+		{
+			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to allocate reusable RGBA staging slot");
+			gs_stagesurface_unmap(hub->stagesurf);
+			return;
+		}
+		if (slot) gstreamer_cpu_frame_slot_unref(slot);
+		hub->cpu_frame_slot = new_slot;
+		slot = new_slot;
+	}
+
+	if (!g_atomic_int_compare_and_exchange(&slot->in_use, 0, 1))
+	{
+		uint64_t drops = ++hub->texture_drop_count;
+		if (drops == 1 || drops % 120 == 0)
+			blog(LOG_WARNING, "[obs-gstreamer-master] CPU encoder busy: dropped RGBA staging frame #%" PRIu64 " (total drops: %" PRIu64 ")",
+				frame_number, drops);
 		gs_stagesurface_unmap(hub->stagesurf);
 		return;
 	}
 
 	bool swap_rb = fmt == GS_BGRA || fmt == GS_BGRA_UNORM || fmt == GS_BGRX || fmt == GS_BGRX_UNORM;
 	bool force_opaque_alpha = fmt == GS_BGRX || fmt == GS_BGRX_UNORM;
-	memset(rgba_map.data, 0, total_size);
-	for (uint32_t y = 0; y < copy_h; y++)
+	if (copy_w < hub->width || copy_h < hub->height)
+		memset(slot->data, 0, total_size);
+
+	if (!swap_rb && !force_opaque_alpha)
 	{
-		const uint8_t *src_row = src_data + (size_t)y * src_linesize;
-		uint8_t *dst_row = rgba_map.data + (size_t)y * row_bytes;
-		for (uint32_t x = 0; x < copy_w; x++)
+		size_t copy_row_bytes = (size_t)copy_w * 4;
+		if (copy_row_bytes == row_bytes && (size_t)src_linesize == row_bytes)
 		{
-			size_t pixel_offset = (size_t)x * 4;
-			dst_row[pixel_offset + 0] = src_row[pixel_offset + (swap_rb ? 2 : 0)];
-			dst_row[pixel_offset + 1] = src_row[pixel_offset + 1];
-			dst_row[pixel_offset + 2] = src_row[pixel_offset + (swap_rb ? 0 : 2)];
-			dst_row[pixel_offset + 3] = force_opaque_alpha ? 255 : src_row[pixel_offset + 3];
+			memcpy(slot->data, src_data, copy_row_bytes * copy_h);
+		}
+		else
+		{
+			for (uint32_t y = 0; y < copy_h; y++)
+				memcpy(slot->data + (size_t)y * row_bytes, src_data + (size_t)y * src_linesize, copy_row_bytes);
 		}
 	}
-	gst_buffer_unmap(rgba_buf, &rgba_map);
+	else
+	{
+		for (uint32_t y = 0; y < copy_h; y++)
+		{
+			const uint8_t *src_row = src_data + (size_t)y * src_linesize;
+			uint8_t *dst_row = slot->data + (size_t)y * row_bytes;
+			for (uint32_t x = 0; x < copy_w; x++)
+			{
+				size_t pixel_offset = (size_t)x * 4;
+				dst_row[pixel_offset + 0] = src_row[pixel_offset + (swap_rb ? 2 : 0)];
+				dst_row[pixel_offset + 1] = src_row[pixel_offset + 1];
+				dst_row[pixel_offset + 2] = src_row[pixel_offset + (swap_rb ? 0 : 2)];
+				dst_row[pixel_offset + 3] = force_opaque_alpha ? 255 : src_row[pixel_offset + 3];
+			}
+		}
+	}
+
+	GstBuffer *rgba_buf = gst_buffer_new_wrapped_full(
+		GST_MEMORY_FLAG_READONLY, slot->data, total_size, 0, total_size,
+		gstreamer_cpu_frame_slot_ref(slot), gstreamer_cpu_frame_slot_release_notify);
+	if (!rgba_buf)
+	{
+		g_atomic_int_set(&slot->in_use, 0);
+		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to wrap reusable RGBA staging buffer");
+		gs_stagesurface_unmap(hub->stagesurf);
+		return;
+	}
 
 	gsize rgba_offsets[GST_VIDEO_MAX_PLANES] = {0};
 	gint rgba_strides[GST_VIDEO_MAX_PLANES] = {(gint)row_bytes};
@@ -1949,7 +2154,7 @@ void gst_master_pipeline_push_texture(gst_master_pipeline_t *hub, void *gpu_hand
 		return;
 	}
 
-	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
+	uint64_t duration = hub->cached_frame_duration;
 	GstClockTime buf_pts = compute_pipeline_pts(hub, pts, duration);
 	GST_BUFFER_PTS(rgba_buf) = buf_pts;
 	GST_BUFFER_DTS(rgba_buf) = buf_pts;
@@ -2008,7 +2213,7 @@ void gst_master_pipeline_push_raw_video(gst_master_pipeline_t *hub, struct video
 		return;
 	}
 
-	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
+	uint64_t duration = hub->cached_frame_duration;
 	GstClockTime buf_pts = compute_pipeline_pts(hub, frame->timestamp, duration);
 	GST_BUFFER_PTS(buf) = buf_pts;
 	GST_BUFFER_DTS(buf) = buf_pts;
@@ -2054,6 +2259,8 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 		hub->texture_drop_count = 0;
 		g_mutex_lock(&hub->pts_mutex);
 		hub->has_first_pts = false;
+		g_atomic_int_set(&hub->has_first_pts_atomic, 0);
+		g_atomic_int_set(&hub->need_startup_keyframe, 1);
 		hub->first_obs_pts = 0;
 		hub->gst_base_running_time = 0;
 		hub->last_pts = 0;
@@ -2061,8 +2268,6 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 
 		blog(LOG_INFO, "[obs-gstreamer-master] First destination active! Starting master encoder.");
 		if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
-
-		gst_master_pipeline_request_keyframe(hub);
 
 		cb = hub->state_cb;
 		ud = hub->state_user_data;
@@ -2077,6 +2282,8 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 
 		g_mutex_lock(&hub->pts_mutex);
 		hub->has_first_pts = false;
+		g_atomic_int_set(&hub->has_first_pts_atomic, 0);
+		g_atomic_int_set(&hub->need_startup_keyframe, 0);
 		g_mutex_unlock(&hub->pts_mutex);
 
 		cb = hub->state_cb;
@@ -2186,6 +2393,25 @@ bool gst_master_pipeline_has_errorignore(void)
 	return available != FALSE;
 }
 
+void gst_master_pipeline_set_branch_aux_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *aux_element)
+{
+	if (!hub || !branch) return;
+	g_mutex_lock(&hub->branch_mutex);
+	GstElement *old_aux = branch->aux_element;
+	branch->aux_element = aux_element ? gst_object_ref(aux_element) : NULL;
+	g_mutex_unlock(&hub->branch_mutex);
+	if (old_aux)
+		gst_object_unref(old_aux);
+}
+
+void gst_master_pipeline_set_gpu_buffer_slots(gst_master_pipeline_t *hub, int slots)
+{
+	if (!hub) return;
+	if (slots < 1) slots = 1;
+	if (slots > GST_MASTER_MAX_GPU_SLOTS) slots = GST_MASTER_MAX_GPU_SLOTS;
+	hub->gpu_buffer_slots = slots;
+}
+
 static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *branch_bin, bool already_in_pipe)
 {
 	g_mutex_lock(&hub->branch_mutex);
@@ -2196,7 +2422,10 @@ static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_
 	GstPad *tee_pad = NULL;
 	GstPad *sink_pad = NULL;
 	GstElement *bin = NULL;
+	GstElement *aux = NULL;
 	gulong keyframe_probe_id = 0;
+	GstElement *pipe_ref = hub->pipe ? gst_object_ref(hub->pipe) : NULL;
+	GstElement *tee_ref = hub->tee ? gst_object_ref(hub->tee) : NULL;
 	if (!was_detaching)
 	{
 		tee_pad = branch->tee_pad;
@@ -2205,6 +2434,8 @@ static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_
 		branch->sink_pad = NULL;
 		bin = branch->bin;
 		branch->bin = NULL;
+		aux = branch->aux_element;
+		branch->aux_element = NULL;
 		keyframe_probe_id = branch->keyframe_probe_id;
 		branch->keyframe_probe_id = 0;
 	}
@@ -2216,21 +2447,24 @@ static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_
 	{
 		if (sink_pad && gst_pad_is_linked(tee_pad))
 			gst_pad_unlink(tee_pad, sink_pad);
-		if (hub->tee)
-			gst_element_release_request_pad(hub->tee, tee_pad);
+		if (tee_ref)
+			gst_element_release_request_pad(tee_ref, tee_pad);
 		gst_object_unref(tee_pad);
 	}
 	if (!already_in_pipe && branch_bin && !was_detaching)
 	{
 		gst_element_set_state(branch_bin, GST_STATE_NULL);
 		GstObject *parent = gst_object_get_parent(GST_OBJECT(branch_bin));
-		if (hub->pipe && parent == GST_OBJECT(hub->pipe))
-			gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+		if (pipe_ref && parent == GST_OBJECT(pipe_ref))
+			gst_bin_remove(GST_BIN(pipe_ref), branch_bin);
 		if (parent)
 			gst_object_unref(parent);
 	}
 	if (sink_pad) gst_object_unref(sink_pad);
 	if (bin) gst_object_unref(bin);
+	if (aux) gst_object_unref(aux);
+	if (tee_ref) gst_object_unref(tee_ref);
+	if (pipe_ref) gst_object_unref(pipe_ref);
 
 	if (removed)
 		gst_master_branch_unref(branch); /* drop hub ref only if we actually removed it */
@@ -2399,7 +2633,8 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 
 	blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' attached directly to hub_tee (single pipeline, shared clock)",
 		branch->name);
-	gst_master_pipeline_request_keyframe(hub);
+	if (g_atomic_int_get(&hub->has_first_pts_atomic) != 0)
+		gst_master_pipeline_request_keyframe(hub);
 	return branch;
 }
 
@@ -2457,6 +2692,10 @@ static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch
 	branch->keyframe_probe_id = 0;
 	GstElement *bin = branch->bin;
 	branch->bin = NULL;
+	GstElement *aux = branch->aux_element;
+	branch->aux_element = NULL;
+	GstElement *pipe_ref = hub->pipe ? gst_object_ref(hub->pipe) : NULL;
+	GstElement *tee_ref = hub->tee ? gst_object_ref(hub->tee) : NULL;
 	g_mutex_unlock(&hub->branch_mutex);
 
 	if (probe_id && sink_pad)
@@ -2467,8 +2706,8 @@ static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch
 	if (tee_pad && sink_pad)
 	{
 		GstState cur_state = GST_STATE_NULL;
-		if (hub->pipe)
-			gst_element_get_state(hub->pipe, &cur_state, NULL, 0);
+		if (pipe_ref)
+			gst_element_get_state(pipe_ref, &cur_state, NULL, 0);
 
 		if (cur_state >= GST_STATE_PAUSED)
 		{
@@ -2514,8 +2753,8 @@ static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch
 
 	if (tee_pad)
 	{
-		if (hub->tee)
-			gst_element_release_request_pad(hub->tee, tee_pad);
+		if (tee_ref)
+			gst_element_release_request_pad(tee_ref, tee_pad);
 		gst_object_unref(tee_pad);
 	}
 
@@ -2523,15 +2762,21 @@ static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch
 	{
 		gst_element_set_state(bin, GST_STATE_NULL);
 		GstObject *parent = gst_object_get_parent(GST_OBJECT(bin));
-		if (hub->pipe && parent == GST_OBJECT(hub->pipe))
-			gst_bin_remove(GST_BIN(hub->pipe), bin);
+		if (pipe_ref && parent == GST_OBJECT(pipe_ref))
+			gst_bin_remove(GST_BIN(pipe_ref), bin);
 		if (parent)
 			gst_object_unref(parent);
 		gst_object_unref(bin);
 	}
 
+	if (aux)
+		gst_object_unref(aux);
 	if (sink_pad)
 		gst_object_unref(sink_pad);
+	if (tee_ref)
+		gst_object_unref(tee_ref);
+	if (pipe_ref)
+		gst_object_unref(pipe_ref);
 
 	blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' detached from hub_tee",
 		branch->name ? branch->name : "branch");
@@ -2608,6 +2853,8 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 	hub->height = height;
 	hub->fps_num = fps_num ? fps_num : 60;
 	hub->fps_den = fps_den ? fps_den : 1;
+	hub->cached_frame_duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
+	hub->gpu_buffer_slots = GST_MASTER_DEFAULT_GPU_SLOTS;
 	hub->state_cb = state_cb;
 	hub->state_user_data = user_data;
 	hub->gpu_input = false;
@@ -2757,7 +3004,53 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 
 			state_ret = gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
 			if (state_ret != GST_STATE_CHANGE_FAILURE)
+			{
+				bool cand_gpu_enc = false;
+#if HAVE_GST_D3D11
+				if (hub->is_d3d11_encoder)
+					cand_gpu_enc = true;
+#endif
+#if HAVE_GST_GL
+				if (hub->gl_rgb_pipeline)
+					cand_gpu_enc = true;
+#endif
+				if (hub->gpu_input && !cand_gpu_enc)
+				{
+					hub->gpu_input = false;
+#if HAVE_GST_D3D11
+					destroy_d3d11_texture_slot(hub);
+					if (hub->d3d11_device)
+					{
+						gst_object_unref(hub->d3d11_device);
+						hub->d3d11_device = NULL;
+					}
+					if (hub->d3d11_native_device)
+					{
+						ID3D11Device_Release(hub->d3d11_native_device);
+						hub->d3d11_native_device = NULL;
+					}
+#endif
+#if HAVE_GST_GL
+					destroy_gl_texture_slot(hub);
+					if (hub->gl_context)
+					{
+						gst_object_unref(hub->gl_context);
+						hub->gl_context = NULL;
+					}
+					if (hub->gl_app_context)
+					{
+						gst_object_unref(hub->gl_app_context);
+						hub->gl_app_context = NULL;
+					}
+					if (hub->gl_display)
+					{
+						gst_object_unref(hub->gl_display);
+						hub->gl_display = NULL;
+					}
+#endif
+				}
 				break;
+			}
 		}
 	}
 
@@ -2846,7 +3139,7 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 				gchar *debug_info = NULL;
 				gst_message_parse_error(msg, &err, &debug_info);
 				blog(LOG_ERROR, "[obs-gstreamer-master] Failed to initialize master pipeline from element '%s': %s (debug: %s)",
-					GST_ELEMENT_NAME(GST_MESSAGE_SRC(msg)),
+					GST_MESSAGE_SRC(msg) ? GST_ELEMENT_NAME(GST_MESSAGE_SRC(msg)) : "unknown",
 					err ? err->message : "State change failure",
 					debug_info ? debug_info : "none");
 				if (err) g_error_free(err);

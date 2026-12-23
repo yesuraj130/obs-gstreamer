@@ -76,6 +76,7 @@ bool obs_frontend_add_dock_by_id(const char *id, const char *title, void *dock) 
 #include <vector>
 #include <string>
 #include <memory>
+#include <algorithm>
 
 #define DEFAULT_MASTER_PIPELINE \
 	"appsrc name=hub_appsrc is-live=true format=GST_FORMAT_TIME do-timestamp=false leaky-type=downstream max-buffers=1 " \
@@ -170,6 +171,7 @@ struct GstMasterHub {
 	std::string video_codec;      /* "h264", "h265" */
 	int bitrate_kbps;
 	int keyint_sec;
+	int gpu_buffer_slots;
 	std::string master_pipeline;
 
 	bool is_active;
@@ -191,6 +193,7 @@ struct GstMasterHub {
 		  video_codec("h264"),
 		  bitrate_kbps(4000),
 		  keyint_sec(1),
+		  gpu_buffer_slots(GST_MASTER_DEFAULT_GPU_SLOTS),
 		  master_pipeline(""),
 		  is_active(false),
 		  active_render_cb(nullptr),
@@ -234,6 +237,7 @@ static void export_dock_status_json()
 		hubObj["gpu_encoder_type"] = QString::fromStdString(hub->gpu_encoder_type);
 		hubObj["video_codec"] = QString::fromStdString(hub->video_codec);
 		hubObj["bitrate_kbps"] = hub->bitrate_kbps;
+		hubObj["gpu_buffer_slots"] = hub->gpu_buffer_slots;
 		hubObj["is_active"] = hub->is_active || is_hub_pipeline_active(hub.get());
 
 		QJsonArray destsArray;
@@ -294,6 +298,7 @@ static void save_dock_config(obs_data_t *save_data)
 		obs_data_set_string(hubObj, "video_codec", hub->video_codec.c_str());
 		obs_data_set_int(hubObj, "bitrate_kbps", hub->bitrate_kbps);
 		obs_data_set_int(hubObj, "keyint_sec", hub->keyint_sec);
+		obs_data_set_int(hubObj, "gpu_buffer_slots", hub->gpu_buffer_slots);
 		obs_data_set_string(hubObj, "master_pipeline", hub->master_pipeline.c_str());
 
 		obs_data_array_t *destsArray = obs_data_array_create();
@@ -369,6 +374,12 @@ static void load_dock_config(obs_data_t *save_data)
 		hub->keyint_sec = obs_data_has_user_value(hubObj, "keyint_sec")
 			? (int)obs_data_get_int(hubObj, "keyint_sec")
 			: 1;
+		int slots = obs_data_has_user_value(hubObj, "gpu_buffer_slots")
+			? (int)obs_data_get_int(hubObj, "gpu_buffer_slots")
+			: GST_MASTER_DEFAULT_GPU_SLOTS;
+		if (slots < 1) slots = 1;
+		if (slots > GST_MASTER_MAX_GPU_SLOTS) slots = GST_MASTER_MAX_GPU_SLOTS;
+		hub->gpu_buffer_slots = slots;
 		hub->master_pipeline = read_data_string(hubObj, "master_pipeline");
 
 		obs_data_array_t *destsArray = obs_data_get_array(hubObj, "destinations");
@@ -586,6 +597,7 @@ static gst_master_pipeline_t *ensure_master_pipeline(GstMasterHub *hub)
 	}
 
 	if (pipe) {
+		gst_master_pipeline_set_gpu_buffer_slots(pipe, hub->gpu_buffer_slots);
 		return pipe;
 	}
 
@@ -1200,6 +1212,13 @@ public:
 		m_keyintSpin->setSuffix(" sec");
 		encoderForm->addRow("Keyframe Interval:", m_keyintSpin);
 
+		m_gpuSlotsSpin = new QSpinBox(this);
+		m_gpuSlotsSpin->setRange(1, GST_MASTER_MAX_GPU_SLOTS);
+		m_gpuSlotsSpin->setValue(std::max(1, std::min(GST_MASTER_MAX_GPU_SLOTS, hub->gpu_buffer_slots)));
+		m_gpuSlotsSpin->setSuffix(" slots");
+		m_gpuSlotsSpin->setToolTip("Number of GPU texture ring buffer slots (1-4). Lower values save VRAM; 2+ avoids dropping frames while the encoder holds the previous frame. Applies on next pipeline start.");
+		encoderForm->addRow("GPU Buffer Slots:", m_gpuSlotsSpin);
+
 		m_customPipeEdit = new QPlainTextEdit(QString::fromStdString(hub->master_pipeline), this);
 		m_customPipeEdit->setPlaceholderText("Optional: Custom pipeline; appsrc must accept RGBA");
 		m_customPipeEdit->setMaximumHeight(45);
@@ -1305,7 +1324,8 @@ private:
 
 		if (isH265) {
 			if (gst_master_pipeline_element_available("nvd3d11h265enc") ||
-			    gst_master_pipeline_element_available("nvh265enc"))
+			    gst_master_pipeline_element_available("nvh265enc") ||
+			    gst_master_pipeline_element_available("nvcudah265enc"))
 				m_encoderCombo->addItem("NVIDIA NVENC H.265 (Detected)", "nvh265enc");
 			else
 				m_encoderCombo->addItem("NVIDIA NVENC H.265 (nvh265enc)", "nvh265enc");
@@ -1320,7 +1340,8 @@ private:
 			else
 				m_encoderCombo->addItem("AMD AMF H.265 (amfh265enc)", "amfh265enc");
 
-			if (gst_master_pipeline_element_available("vah265enc"))
+			if (gst_master_pipeline_element_available("vah265enc") ||
+			    gst_master_pipeline_element_available("vaapih265enc"))
 				m_encoderCombo->addItem("VAAPI GPU H.265 (Detected)", "vah265enc");
 			else
 				m_encoderCombo->addItem("VAAPI GPU H.265 (vah265enc)", "vah265enc");
@@ -1578,21 +1599,29 @@ private:
 			btnStop->setStyleSheet(obsBtnStyle);
 			btnStop->setEnabled(dest->is_active);
 
-			connect(btnStart, &QPushButton::clicked, [this, i]() {
+			connect(btnStart, &QPushButton::clicked, [this, i, btnStart]() {
 				m_destList->setCurrentRow((int)i);
 				if (i < m_hub->destinations.size()) {
+					btnStart->setEnabled(false);
 					start_destination(m_hub.get(), m_hub->destinations[i].get());
 					export_dock_status_json();
-					refreshDestList();
+					QPointer<GstMasterDetailDialog> guard(this);
+					QTimer::singleShot(0, this, [guard]() {
+						if (guard) guard->refreshDestList();
+					});
 				}
 			});
 
-			connect(btnStop, &QPushButton::clicked, [this, i]() {
+			connect(btnStop, &QPushButton::clicked, [this, i, btnStop]() {
 				m_destList->setCurrentRow((int)i);
 				if (i < m_hub->destinations.size()) {
+					btnStop->setEnabled(false);
 					stop_destination(m_hub.get(), m_hub->destinations[i].get());
 					export_dock_status_json();
-					refreshDestList();
+					QPointer<GstMasterDetailDialog> guard(this);
+					QTimer::singleShot(0, this, [guard]() {
+						if (guard) guard->refreshDestList();
+					});
 				}
 			});
 
@@ -1725,6 +1754,7 @@ private:
 		m_hub->video_codec = m_codecCombo->currentData().toString().toStdString();
 		m_hub->bitrate_kbps = m_bitrateSpin->value();
 		m_hub->keyint_sec = m_keyintSpin->value();
+		m_hub->gpu_buffer_slots = m_gpuSlotsSpin->value();
 		m_hub->master_pipeline = m_customPipeEdit->toPlainText().toStdString();
 
 		export_dock_status_json();
@@ -1741,6 +1771,7 @@ private:
 	QComboBox *m_encoderCombo;
 	QSpinBox *m_bitrateSpin;
 	QSpinBox *m_keyintSpin;
+	QSpinBox *m_gpuSlotsSpin;
 	QPlainTextEdit *m_customPipeEdit;
 	QListWidget *m_destList;
 

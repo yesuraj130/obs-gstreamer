@@ -18,6 +18,7 @@ struct encoder_private_data {
 	gint in_flight;
 	bool destroying;
 	gst_master_pipeline_t *pipeline;
+	enum video_format obs_format;
 	bool active;
 };
 
@@ -29,9 +30,9 @@ static const char *encoder_cb_get_name(void *type_data)
 
 static void encoder_cb_get_video_info(void *data, struct video_scale_info *info)
 {
-	UNUSED_PARAMETER(data);
 	if (!info) return;
-	info->format = VIDEO_FORMAT_RGBA;
+	struct encoder_private_data *priv = (struct encoder_private_data *)data;
+	info->format = (priv && priv->obs_format != VIDEO_FORMAT_NONE) ? priv->obs_format : VIDEO_FORMAT_RGBA;
 }
 
 static void *encoder_cb_create(obs_data_t *settings, obs_encoder_t *encoder)
@@ -41,6 +42,7 @@ static void *encoder_cb_create(obs_data_t *settings, obs_encoder_t *encoder)
 	g_mutex_init(&data->lock);
 	g_cond_init(&data->idle_cond);
 	data->encoder = encoder;
+	data->obs_format = VIDEO_FORMAT_RGBA;
 	data->active = false;
 	return data;
 }
@@ -274,7 +276,14 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 		}
 	}
 
-	cb->pipeline = gst_master_pipeline_create(custom_master_pipe, encoder_type, video_codec, bitrate_kbps, keyint_sec, width, height, fps_num, fps_den, false, pipeline_state_change, cb);
+	enum video_format obs_fmt = (ovi.output_format == VIDEO_FORMAT_NV12)
+		? VIDEO_FORMAT_NV12
+		: VIDEO_FORMAT_RGBA;
+	GstVideoFormat gst_fmt = (obs_fmt == VIDEO_FORMAT_NV12)
+		? GST_VIDEO_FORMAT_NV12
+		: GST_VIDEO_FORMAT_RGBA;
+
+	cb->pipeline = gst_master_pipeline_create_with_format(custom_master_pipe, encoder_type, video_codec, bitrate_kbps, keyint_sec, width, height, fps_num, fps_den, false, gst_fmt, pipeline_state_change, cb);
 	if (!cb->pipeline)
 	{
 		if (cb->source) obs_source_release(cb->source);
@@ -299,6 +308,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 	{
 		g_mutex_lock(&priv->lock);
 		priv->pipeline = cb->pipeline;
+		priv->obs_format = obs_fmt;
 		priv->active = false;
 		g_mutex_unlock(&priv->lock);
 	}
@@ -319,7 +329,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 
 	if (type == GST_SOURCE_MAIN_OUTPUT)
 	{
-		obs_output_set_media(cb->output, obs_get_video(), obs_get_audio());
+		obs_output_set_media(cb->output, obs_get_video(), NULL);
 	}
 	else if (cb->source)
 	{
@@ -339,7 +349,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 			bfree(cb);
 			return NULL;
 		}
-		obs_output_set_media(cb->output, cb->custom_video, obs_get_audio());
+		obs_output_set_media(cb->output, cb->custom_video, NULL);
 	}
 
 	return cb;
