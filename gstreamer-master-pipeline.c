@@ -2546,12 +2546,71 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 	g_ptr_array_add(hub->branches, branch);
 	g_mutex_unlock(&hub->branch_mutex);
 
-	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: syncing state for branch '%s' (already_in_pipe=%d)",
-		branch->name, already_in_pipe ? 1 : 0);
-	if (!gst_element_sync_state_with_parent(branch_bin) || g_atomic_int_get(&branch->failed))
+	GstObject *bin_parent_before = gst_object_get_parent(GST_OBJECT(branch_bin));
+	gboolean parent_matches = (bin_parent_before == GST_OBJECT(pipe_ref));
+	gboolean bin_locked = gst_element_is_locked_state(branch_bin);
+	GstState pipe_cur = GST_STATE_VOID_PENDING, pipe_pend = GST_STATE_VOID_PENDING;
+	GstState bin_cur = GST_STATE_VOID_PENDING, bin_pend = GST_STATE_VOID_PENDING;
+	GstStateChangeReturn pipe_state_ret = gst_element_get_state(pipe_ref, &pipe_cur, &pipe_pend, 0);
+	GstStateChangeReturn bin_state_ret = gst_element_get_state(branch_bin, &bin_cur, &bin_pend, 0);
+
+	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: syncing state for branch '%s' (already_in_pipe=%d, parent=%p, pipe=%p, parent_matches=%d, locked=%d, pipe_state=%s/%s ret=%d, bin_state=%s/%s ret=%d)",
+		branch->name,
+		already_in_pipe ? 1 : 0,
+		(void *)bin_parent_before,
+		(void *)pipe_ref,
+		parent_matches ? 1 : 0,
+		bin_locked ? 1 : 0,
+		gst_element_state_get_name(pipe_cur),
+		gst_element_state_get_name(pipe_pend),
+		(int)pipe_state_ret,
+		gst_element_state_get_name(bin_cur),
+		gst_element_state_get_name(bin_pend),
+		(int)bin_state_ret);
+	if (bin_parent_before)
+		gst_object_unref(bin_parent_before);
+
+	gboolean sync_ok = gst_element_sync_state_with_parent(branch_bin);
+	gboolean branch_failed = (g_atomic_int_get(&branch->failed) != 0);
+	if (!sync_ok || branch_failed)
 	{
-		blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed to sync state with master pipeline; isolating without affecting master",
-			branch->name);
+		GstState bin_cur_after = GST_STATE_VOID_PENDING, bin_pend_after = GST_STATE_VOID_PENDING;
+		GstStateChangeReturn bin_ret_after = gst_element_get_state(branch_bin, &bin_cur_after, &bin_pend_after, 0);
+		blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed to sync state with master pipeline (sync_ok=%d, branch_failed=%d, bin_state_after=%s/%s ret=%d); isolating without affecting master",
+			branch->name,
+			sync_ok ? 1 : 0,
+			branch_failed ? 1 : 0,
+			gst_element_state_get_name(bin_cur_after),
+			gst_element_state_get_name(bin_pend_after),
+			(int)bin_ret_after);
+
+		if (GST_IS_BIN(branch_bin))
+		{
+			GstIterator *it = gst_bin_iterate_elements(GST_BIN(branch_bin));
+			if (it)
+			{
+				GValue item = G_VALUE_INIT;
+				while (gst_iterator_next(it, &item) == GST_ITERATOR_OK)
+				{
+					GstElement *child = GST_ELEMENT(g_value_get_object(&item));
+					if (child)
+					{
+						GstState c_cur = GST_STATE_VOID_PENDING, c_pend = GST_STATE_VOID_PENDING;
+						GstStateChangeReturn c_ret = gst_element_get_state(child, &c_cur, &c_pend, 0);
+						blog(LOG_ERROR, "[obs-gstreamer-master]   child '%s': locked=%d state=%s/%s ret=%d",
+							GST_ELEMENT_NAME(child),
+							gst_element_is_locked_state(child) ? 1 : 0,
+							gst_element_state_get_name(c_cur),
+							gst_element_state_get_name(c_pend),
+							(int)c_ret);
+					}
+					g_value_reset(&item);
+				}
+				g_value_unset(&item);
+				gst_iterator_free(it);
+			}
+		}
+
 		gst_object_unref(sink_pad);
 		gst_object_unref(tee_ref);
 		gst_object_unref(pipe_ref);
