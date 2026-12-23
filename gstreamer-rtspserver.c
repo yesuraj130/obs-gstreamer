@@ -115,14 +115,14 @@ static gboolean hub_rtsp_media_unprepare(GstRTSPMedia *media)
 	HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
 
 	g_mutex_lock(&self->lock);
-	gst_master_pipeline_t *hub = self->hub;
+	gst_master_pipeline_t *hub = self->hub ? gst_master_pipeline_ref(self->hub) : NULL;
 	gst_master_branch_t *branch = self->master_branch;
 	self->master_branch = NULL;
 	GstElement *rtpbin = self->rtpbin ? gst_object_ref(self->rtpbin) : NULL;
 	GstElement *branch_bin = self->branch_bin ? gst_object_ref(self->branch_bin) : NULL;
 	g_mutex_unlock(&self->lock);
 
-	GstElement *hub_pipe = hub ? gst_master_pipeline_get_pipe(hub) : NULL;
+	GstElement *hub_pipe = hub ? gst_master_pipeline_ref_pipe(hub) : NULL;
 
 	/* Detach only this RTSP mount's branch bin from hub_tee */
 	if (branch)
@@ -157,20 +157,29 @@ static gboolean hub_rtsp_media_unprepare(GstRTSPMedia *media)
 	GstPipeline *dummy = GST_PIPELINE(gst_pipeline_new("hub-rtsp-dummy"));
 	if (dummy) {
 		gst_rtsp_media_take_pipeline(media, dummy);
-		if (rtpbin && GST_OBJECT_PARENT(rtpbin) == NULL)
-			gst_bin_add(GST_BIN(dummy), rtpbin);
+		if (rtpbin) {
+			GstObject *rtp_parent = gst_object_get_parent(GST_OBJECT(rtpbin));
+			if (rtp_parent == NULL)
+				gst_bin_add(GST_BIN(dummy), rtpbin);
+			else
+				gst_object_unref(rtp_parent);
+		}
 	}
 
 	gboolean ret = GST_RTSP_MEDIA_CLASS(hub_rtsp_media_parent_class)->unprepare(media);
 
+	if (hub_pipe) gst_object_unref(hub_pipe);
 	if (rtpbin) gst_object_unref(rtpbin);
 	if (branch_bin) gst_object_unref(branch_bin);
 
 	g_mutex_lock(&self->lock);
 	g_clear_object(&self->rtpbin);
 	g_clear_object(&self->branch_bin);
+	gst_master_pipeline_t *old_hub = self->hub;
 	self->hub = NULL;
 	g_mutex_unlock(&self->lock);
+	if (old_hub) gst_master_pipeline_unref(old_hub);
+	if (hub) gst_master_pipeline_unref(hub);
 	return ret;
 }
 
@@ -179,6 +188,10 @@ static void hub_rtsp_media_finalize(GObject *object)
 	HubRTSPMedia *self = HUB_RTSP_MEDIA(object);
 	g_clear_object(&self->rtpbin);
 	g_clear_object(&self->branch_bin);
+	if (self->hub) {
+		gst_master_pipeline_unref(self->hub);
+		self->hub = NULL;
+	}
 	bfree(self->branch_name);
 	self->branch_name = NULL;
 	g_mutex_clear(&self->lock);
@@ -314,37 +327,44 @@ static GstElement *hub_rtsp_media_factory_create_pipeline(GstRTSPMediaFactory *f
 	UNUSED_PARAMETER(media);
 	HubRTSPMediaFactory *self = HUB_RTSP_MEDIA_FACTORY(factory);
 	g_mutex_lock(&self->lock);
-	gst_master_pipeline_t *hub = self->hub;
+	gst_master_pipeline_t *hub = self->hub ? gst_master_pipeline_ref(self->hub) : NULL;
 	g_mutex_unlock(&self->lock);
 
-	GstElement *pipe = hub ? gst_master_pipeline_get_pipe(hub) : NULL;
-	if (!pipe)
-		return NULL;
-	return GST_ELEMENT(gst_object_ref(pipe));
+	GstElement *pipe = hub ? gst_master_pipeline_ref_pipe(hub) : NULL;
+	if (hub)
+		gst_master_pipeline_unref(hub);
+	return pipe;
 }
 
 static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *factory, const GstRTSPUrl *url)
 {
 	HubRTSPMediaFactory *self = HUB_RTSP_MEDIA_FACTORY(factory);
 	g_mutex_lock(&self->lock);
-	gst_master_pipeline_t *hub = self->hub;
+	gst_master_pipeline_t *hub = self->hub ? gst_master_pipeline_ref(self->hub) : NULL;
 	char *bname = self->branch_name ? g_strdup(self->branch_name) : NULL;
 	g_mutex_unlock(&self->lock);
 
-	if (!hub || !gst_master_pipeline_get_pipe(hub)) {
+	GstElement *check_pipe = hub ? gst_master_pipeline_ref_pipe(hub) : NULL;
+	if (!hub || !check_pipe) {
+		if (check_pipe) gst_object_unref(check_pipe);
+		if (hub) gst_master_pipeline_unref(hub);
 		g_free(bname);
 		return NULL;
 	}
+	gst_object_unref(check_pipe);
 
 	GstRTSPMedia *media = GST_RTSP_MEDIA_FACTORY_CLASS(hub_rtsp_media_factory_parent_class)->construct(factory, url);
 	if (!media) {
+		gst_master_pipeline_unref(hub);
 		g_free(bname);
 		return NULL;
 	}
 
 	HubRTSPMedia *hub_media = HUB_RTSP_MEDIA(media);
 	g_mutex_lock(&hub_media->lock);
-	hub_media->hub = hub;
+	if (hub_media->hub)
+		gst_master_pipeline_unref(hub_media->hub);
+	hub_media->hub = gst_master_pipeline_ref(hub);
 	bfree(hub_media->branch_name);
 	hub_media->branch_name = bstrdup(bname ? bname : "RTSP");
 	g_clear_object(&hub_media->branch_bin);
@@ -353,26 +373,34 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 	g_mutex_unlock(&hub_media->lock);
 	g_free(bname);
 
-	GstClock *hub_clock = gst_master_pipeline_get_clock(hub);
-	if (hub_clock)
+	GstClock *hub_clock = gst_master_pipeline_ref_clock(hub);
+	if (hub_clock) {
 		gst_rtsp_media_set_clock(media, hub_clock);
+		gst_object_unref(hub_clock);
+	}
 	gst_rtsp_media_set_eos_shutdown(media, FALSE);
 	gst_rtsp_media_set_reusable(media, FALSE);
 	gst_rtsp_media_set_suspend_mode(media, GST_RTSP_SUSPEND_MODE_NONE);
 
 	/* gst_rtsp_media_take_pipeline already added branch_bin to hub->pipe; link it to hub_tee */
-	gst_master_branch_t *linked = gst_master_pipeline_link_branch(
-		hub, branch_bin, hub_media->branch_name, true);
+	gst_master_branch_t *linked = gst_master_pipeline_link_branch_with_error_cb(
+		hub, branch_bin, hub_media->branch_name, true,
+		hub_rtsp_media_error_cb, g_object_ref(hub_media), g_object_unref);
 	if (!linked) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to link RTSP branch '%s' to hub_tee",
 			hub_media->branch_name);
-		GstElement *hub_pipe = gst_master_pipeline_get_pipe(hub);
-		if (hub_pipe && branch_bin &&
-		    GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub_pipe)) {
-			gst_element_set_state(branch_bin, GST_STATE_NULL);
-			gst_bin_remove(GST_BIN(hub_pipe), branch_bin);
+		GstElement *hub_pipe = gst_master_pipeline_ref_pipe(hub);
+		if (hub_pipe && branch_bin) {
+			GstObject *parent = gst_object_get_parent(GST_OBJECT(branch_bin));
+			if (parent == GST_OBJECT(hub_pipe)) {
+				gst_element_set_state(branch_bin, GST_STATE_NULL);
+				gst_bin_remove(GST_BIN(hub_pipe), branch_bin);
+			}
+			if (parent) gst_object_unref(parent);
 		}
+		if (hub_pipe) gst_object_unref(hub_pipe);
 		if (branch_bin) gst_object_unref(branch_bin);
+		gst_master_pipeline_unref(hub);
 		g_object_unref(media);
 		return NULL;
 	}
@@ -381,10 +409,8 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 	hub_media->master_branch = linked;
 	g_mutex_unlock(&hub_media->lock);
 
-	gst_master_pipeline_set_branch_error_cb(
-		hub, linked, hub_rtsp_media_error_cb, g_object_ref(hub_media), g_object_unref);
-
 	if (branch_bin) gst_object_unref(branch_bin);
+	gst_master_pipeline_unref(hub);
 	return media;
 }
 
@@ -395,7 +421,10 @@ static void hub_rtsp_media_factory_finalize(GObject *object)
 	self->branch_name = NULL;
 	bfree(self->launch_str);
 	self->launch_str = NULL;
-	self->hub = NULL;
+	if (self->hub) {
+		gst_master_pipeline_unref(self->hub);
+		self->hub = NULL;
+	}
 	g_mutex_clear(&self->lock);
 	G_OBJECT_CLASS(hub_rtsp_media_factory_parent_class)->finalize(object);
 }
@@ -652,9 +681,21 @@ static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
 	}
 
 	char *result = NULL;
-	if (g_str_has_prefix(trimmed, "queue")) {
+	bool starts_with_queue = g_str_has_prefix(trimmed, "queue") &&
+		(trimmed[5] == '\0' || trimmed[5] == ' ' || trimmed[5] == '\t' || trimmed[5] == '!');
+	bool has_errorignore_elem = false;
+	for (const char *p = trimmed; p && (p = strstr(p, "errorignore")) != NULL; p += strlen("errorignore")) {
+		bool left_ok = (p == trimmed || p[-1] == ' ' || p[-1] == '\t' || p[-1] == '!');
+		char r = p[strlen("errorignore")];
+		bool right_ok = (r == '\0' || r == ' ' || r == '\t' || r == '!');
+		if (left_ok && right_ok) {
+			has_errorignore_elem = true;
+			break;
+		}
+	}
+	if (starts_with_queue) {
 		const char *bang = strchr(trimmed, '!');
-		if (bang && ei_frag[0] && strstr(trimmed, "errorignore") == NULL) {
+		if (bang && ei_frag[0] && !has_errorignore_elem) {
 			gchar *head = g_strndup(trimmed, (gsize)(bang - trimmed + 1));
 			gchar *joined = g_strdup_printf("%s %s%s", head, ei_frag, g_strchug((gchar *)(bang + 1)));
 			result = bstrdup(joined);
@@ -692,9 +733,20 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 
 	g_mutex_lock(&g_rtsp_ctx_mutex);
 	if (!g_rtsp_context) {
-		g_rtsp_context = g_main_context_new();
-		g_rtsp_loop = g_main_loop_new(g_rtsp_context, FALSE);
-		g_rtsp_thread = g_thread_new("gst_hub_rtsp_loop", (GThreadFunc)g_main_loop_run, g_rtsp_loop);
+		GMainContext *new_ctx = g_main_context_new();
+		GMainLoop *new_loop = new_ctx ? g_main_loop_new(new_ctx, FALSE) : NULL;
+		GThread *new_thread = new_loop ? g_thread_new("gst_hub_rtsp_loop", (GThreadFunc)g_main_loop_run, new_loop) : NULL;
+		if (!new_thread) {
+			blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to start RTSP main loop thread");
+			if (new_loop) g_main_loop_unref(new_loop);
+			if (new_ctx) g_main_context_unref(new_ctx);
+			g_mutex_unlock(&g_rtsp_ctx_mutex);
+			g_mutex_unlock(&g_hub_mutex);
+			return NULL;
+		}
+		g_rtsp_context = new_ctx;
+		g_rtsp_loop = new_loop;
+		g_rtsp_thread = new_thread;
 	}
 	g_mutex_unlock(&g_rtsp_ctx_mutex);
 
@@ -757,7 +809,7 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 
 	HubRTSPMediaFactory *hub_factory = g_object_new(HUB_TYPE_RTSP_MEDIA_FACTORY, NULL);
 	g_mutex_lock(&hub_factory->lock);
-	hub_factory->hub = pipeline;
+	hub_factory->hub = gst_master_pipeline_ref(pipeline);
 	hub_factory->branch_name = bstrdup(branch->name);
 	hub_factory->launch_str = build_rtsp_branch_desc(rtsp_pipeline, is_hevc);
 	g_mutex_unlock(&hub_factory->lock);
@@ -894,28 +946,33 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 	g_free(bin_name);
 	gst_object_ref_sink(bin);
 
-	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch(
-		pipeline, bin, name ? name : "Custom Pipeline", true);
-	gst_object_unref(bin);
-	if (!master_branch) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach custom branch '%s' to hub_tee",
-			name ? name : "Custom");
-		g_free(launch_str);
-		g_mutex_unlock(&g_hub_mutex);
-		return NULL;
-	}
-
 	struct gst_hub_branch *branch = bzalloc(sizeof(struct gst_hub_branch));
 	g_atomic_int_set(&branch->refcount, 1);
 	branch->name = bstrdup(name ? name : "Custom Pipeline");
 	branch->is_pipeline = true;
 	branch->pipeline = pipeline;
-	branch->master_branch = master_branch;
 	branch->active = true;
 	g_mutex_init(&branch->lock);
 
-	gst_master_pipeline_set_branch_error_cb(
-		pipeline, master_branch, hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
+	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch_with_error_cb(
+		pipeline, bin, branch->name, true,
+		hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
+	gst_object_unref(bin);
+	if (!master_branch) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach custom branch '%s' to hub_tee",
+			branch->name);
+		g_mutex_lock(&branch->lock);
+		branch->active = false;
+		g_mutex_unlock(&branch->lock);
+		hub_branch_unref(branch);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+
+	g_mutex_lock(&branch->lock);
+	branch->master_branch = master_branch;
+	g_mutex_unlock(&branch->lock);
 
 	branch->next = g_branches;
 	g_branches = branch;
@@ -1142,7 +1199,8 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	GstPad *q_sink = gst_element_get_static_pad(tcp_in_q, "sink");
 	if (q_sink) {
 		branch->tcp_gate_probe_id = gst_pad_add_probe(
-			q_sink, GST_PAD_PROBE_TYPE_BUFFER, tcp_gate_probe, branch, NULL);
+			q_sink, GST_PAD_PROBE_TYPE_BUFFER, tcp_gate_probe,
+			hub_branch_ref(branch), (GDestroyNotify)hub_branch_unref);
 		gst_object_unref(q_sink);
 	}
 
@@ -1153,8 +1211,9 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 
 	gst_object_ref_sink(bin);
 
-	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch(
-		pipeline, bin, branch->name, true);
+	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch_with_error_cb(
+		pipeline, bin, branch->name, true,
+		hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
 	gst_object_unref(bin);
 	if (!master_branch) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server branch '%s' failed to attach to hub_tee",
@@ -1181,9 +1240,6 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	/* Keep socket listening while keeping the master encoder paused until a TCP client connects;
 	 * deactivate before publishing branch->master_branch so early connects cannot be overwritten. */
 	gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
-
-	gst_master_pipeline_set_branch_error_cb(
-		pipeline, master_branch, hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
 
 	g_mutex_lock(&branch->lock);
 	branch->master_branch = master_branch;
@@ -1306,23 +1362,22 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 		return;
 	}
 
-	branch->client_count++;
-	int current_clients = branch->client_count;
-
 	if (branch->media != media) {
 		if (branch->media) {
 			g_signal_handlers_disconnect_by_data(branch->media, branch);
 			gst_object_unref(branch->media);
 		}
 		branch->media = (GstRTSPMedia *)gst_object_ref(media);
+		branch->client_count = 1;
 		g_signal_connect_data(media, "unprepared", G_CALLBACK(media_unprepared_cb),
 			hub_branch_ref(branch), hub_branch_closure_unref, 0);
 	}
+	int current_clients = branch->client_count;
 
 	gst_master_pipeline_t *pipeline = branch->pipeline;
 	g_mutex_unlock(&branch->lock);
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client connected on %s%s (clients=%d, single pipeline hub_tee)",
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP media configured on %s%s (active_media=%d, single pipeline hub_tee)",
 		branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
 		current_clients);
 
@@ -1332,24 +1387,21 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 
 static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
 {
-	UNUSED_PARAMETER(media);
 	struct gst_hub_branch *branch = (struct gst_hub_branch *)user_data;
 	if (!branch) return;
 
 	g_mutex_lock(&branch->lock);
-	if (!branch->active) {
+	if (!branch->active || branch->media != media) {
 		g_mutex_unlock(&branch->lock);
 		return;
 	}
 
-	if (branch->client_count > 0) branch->client_count--;
+	branch->client_count = 0;
 	int remaining = branch->client_count;
 
-	if (branch->client_count == 0 && branch->media) {
-		g_signal_handlers_disconnect_by_data(branch->media, branch);
-		gst_object_unref(branch->media);
-		branch->media = NULL;
-	}
+	g_signal_handlers_disconnect_by_data(branch->media, branch);
+	gst_object_unref(branch->media);
+	branch->media = NULL;
 	g_mutex_unlock(&branch->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client disconnected on %s%s (remaining=%d)",
@@ -1400,8 +1452,10 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 			}
 			HubRTSPMediaFactory *hf = HUB_RTSP_MEDIA_FACTORY(branch->factory);
 			g_mutex_lock(&hf->lock);
+			gst_master_pipeline_t *old_hub = hf->hub;
 			hf->hub = NULL;
 			g_mutex_unlock(&hf->lock);
+			if (old_hub) gst_master_pipeline_unref(old_hub);
 			gst_object_unref(branch->factory);
 			branch->factory = NULL;
 		}

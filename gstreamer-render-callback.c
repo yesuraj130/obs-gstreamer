@@ -22,6 +22,8 @@ struct gst_render_callback
 	bool destroying;
 	volatile gint hook_active;
 	bool main_texture_null_logged;
+	GCond idle_cond;
+	gint in_flight;
 	bool main_texture_logged;
 	uint64_t last_frame_time;
 };
@@ -31,18 +33,36 @@ static void render_callback_handler(void *param, uint32_t cx, uint32_t cy)
 	UNUSED_PARAMETER(cx);
 	UNUSED_PARAMETER(cy);
 	gst_render_callback_t *cb = (gst_render_callback_t *)param;
-	if (!cb || !g_atomic_int_get(&cb->hook_active) || !cb->pipeline) return;
+	if (!cb) return;
+
+	g_mutex_lock(&cb->hook_mutex);
+	if (cb->destroying || !g_atomic_int_get(&cb->hook_active) || !cb->pipeline)
+	{
+		g_mutex_unlock(&cb->hook_mutex);
+		return;
+	}
+	gst_master_pipeline_t *pipeline = cb->pipeline;
+	gst_source_type_t source_type = cb->source_type;
+	gs_texrender_t *texrender = cb->texrender;
+	obs_view_t *view = cb->view;
+	obs_source_t *source_ref = (source_type == GST_SOURCE_SOURCE && cb->source)
+		? obs_source_get_ref(cb->source)
+		: NULL;
+	uint32_t width = cb->width;
+	uint32_t height = cb->height;
+	cb->in_flight++;
+	g_mutex_unlock(&cb->hook_mutex);
 
 	uint64_t cur_frame_time = obs_get_video_frame_time();
 	if (cur_frame_time != 0 && cb->last_frame_time == cur_frame_time)
 	{
 		/* Secondary render pass in the exact same frame tick (e.g. Studio Mode Preview, Projector, Multiview) */
-		return;
+		goto done_in_flight;
 	}
 	cb->last_frame_time = cur_frame_time;
 	uint64_t pts = cur_frame_time ? cur_frame_time : os_gettime_ns();
 
-	if (cb->source_type == GST_SOURCE_MAIN_OUTPUT)
+	if (source_type == GST_SOURCE_MAIN_OUTPUT)
 	{
 		gs_texture_t *tex = obs_get_main_texture();
 		if (tex)
@@ -54,42 +74,52 @@ static void render_callback_handler(void *param, uint32_t cx, uint32_t cy)
 					(int)gs_texture_get_color_format(tex));
 				cb->main_texture_logged = true;
 			}
-			gst_master_pipeline_push_texture(cb->pipeline, tex, pts);
+			gst_master_pipeline_push_texture(pipeline, tex, pts);
 		} else if (!cb->main_texture_null_logged) {
 			blog(LOG_WARNING, "[obs-gstreamer-render-callback] Main output texture is not available");
 			cb->main_texture_null_logged = true;
 		}
-		return;
+		goto done_in_flight;
 	}
 
-	if (!cb->texrender) return;
+	if (!texrender)
+		goto done_in_flight;
 
-	gs_texrender_reset(cb->texrender);
-	if (!gs_texrender_begin(cb->texrender, cb->width, cb->height))
-		return;
+	gs_texrender_reset(texrender);
+	if (!gs_texrender_begin(texrender, width, height))
+		goto done_in_flight;
 
 	struct vec4 clear_color;
 	vec4_zero(&clear_color);
 	gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
-	gs_ortho(0.0f, (float)cb->width, 0.0f, (float)cb->height, -100.0f, 100.0f);
+	gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
 	gs_enable_blending(false);
 
-	if (cb->source_type == GST_SOURCE_SOURCE && cb->source)
+	if (source_type == GST_SOURCE_SOURCE && source_ref)
 	{
-		obs_source_video_render(cb->source);
+		obs_source_video_render(source_ref);
 	}
-	else if (cb->view)
+	else if (view)
 	{
-		obs_view_render(cb->view);
+		obs_view_render(view);
 	}
 
-	gs_texrender_end(cb->texrender);
+	gs_texrender_end(texrender);
 
-	gs_texture_t *tex = gs_texrender_get_texture(cb->texrender);
+	gs_texture_t *tex = gs_texrender_get_texture(texrender);
 	if (tex)
 	{
-		gst_master_pipeline_push_texture(cb->pipeline, tex, pts);
+		gst_master_pipeline_push_texture(pipeline, tex, pts);
 	}
+
+done_in_flight:
+	if (source_ref)
+		obs_source_release(source_ref);
+	g_mutex_lock(&cb->hook_mutex);
+	cb->in_flight--;
+	if (cb->in_flight == 0)
+		g_cond_broadcast(&cb->idle_cond);
+	g_mutex_unlock(&cb->hook_mutex);
 }
 
 static void render_callback_main_rendered_handler(void *param)
@@ -141,6 +171,7 @@ gst_render_callback_t *gst_render_callback_create(gst_source_type_t type, const 
 {
 	gst_render_callback_t *cb = bzalloc(sizeof(gst_render_callback_t));
 	g_mutex_init(&cb->hook_mutex);
+	g_cond_init(&cb->idle_cond);
 	cb->source_type = type;
 
 	struct obs_video_info ovi = {};
@@ -158,6 +189,7 @@ gst_render_callback_t *gst_render_callback_create(gst_source_type_t type, const 
 		if (!cb->source)
 		{
 			blog(LOG_ERROR, "[obs-gstreamer-render-callback] Failed to resolve target OBS source");
+			g_cond_clear(&cb->idle_cond);
 			g_mutex_clear(&cb->hook_mutex);
 			bfree(cb);
 			return NULL;
@@ -179,6 +211,7 @@ gst_render_callback_t *gst_render_callback_create(gst_source_type_t type, const 
 	if (!cb->pipeline)
 	{
 		if (cb->source) obs_source_release(cb->source);
+		g_cond_clear(&cb->idle_cond);
 		g_mutex_clear(&cb->hook_mutex);
 		bfree(cb);
 		return NULL;
@@ -217,42 +250,55 @@ void gst_render_callback_destroy(gst_render_callback_t *cb)
 
 	g_mutex_lock(&cb->hook_mutex);
 	cb->destroying = true;
-	if (g_atomic_int_get(&cb->hook_active))
+	bool had_hook = g_atomic_int_get(&cb->hook_active) != 0;
+	gst_source_type_t source_type = cb->source_type;
+	g_atomic_int_set(&cb->hook_active, 0);
+	g_mutex_unlock(&cb->hook_mutex);
+
+	if (had_hook)
 	{
 		obs_main_rendered_callback_fn remove_rendered = obs_resolve_remove_main_rendered_callback();
-		if (cb->source_type == GST_SOURCE_MAIN_OUTPUT && remove_rendered)
+		if (source_type == GST_SOURCE_MAIN_OUTPUT && remove_rendered)
 			remove_rendered(render_callback_main_rendered_handler, cb);
 		else
 			obs_remove_main_render_callback(render_callback_handler, cb);
-		g_atomic_int_set(&cb->hook_active, 0);
 	}
+
+	g_mutex_lock(&cb->hook_mutex);
+	while (cb->in_flight > 0)
+		g_cond_wait(&cb->idle_cond, &cb->hook_mutex);
+	gst_master_pipeline_t *pipeline = cb->pipeline;
+	cb->pipeline = NULL;
+	gs_texrender_t *texrender = cb->texrender;
+	cb->texrender = NULL;
+	obs_view_t *view = cb->view;
+	cb->view = NULL;
+	obs_source_t *source = cb->source;
+	cb->source = NULL;
 	g_mutex_unlock(&cb->hook_mutex);
 
-	if (cb->pipeline)
+	if (pipeline)
 	{
-		gst_master_pipeline_destroy(cb->pipeline);
-		cb->pipeline = NULL;
+		gst_master_pipeline_destroy(pipeline);
 	}
 
-	if (cb->texrender)
+	if (texrender)
 	{
 		obs_enter_graphics();
-		gs_texrender_destroy(cb->texrender);
-		cb->texrender = NULL;
+		gs_texrender_destroy(texrender);
 		obs_leave_graphics();
 	}
 
-	if (cb->view)
+	if (view)
 	{
-		obs_view_destroy(cb->view);
-		cb->view = NULL;
+		obs_view_destroy(view);
 	}
 
-	if (cb->source)
+	if (source)
 	{
-		obs_source_release(cb->source);
-		cb->source = NULL;
+		obs_source_release(source);
 	}
+	g_cond_clear(&cb->idle_cond);
 	g_mutex_clear(&cb->hook_mutex);
 	bfree(cb);
 }

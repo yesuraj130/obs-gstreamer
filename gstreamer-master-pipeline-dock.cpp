@@ -36,7 +36,9 @@ bool obs_frontend_add_dock_by_id(const char *id, const char *title, void *dock) 
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonArray>
 #include <QtCore/QFile>
+#include <QtCore/QDir>
 #include <QtCore/QDateTime>
+#include <QtCore/QPointer>
 
 #include <QtGui/QColor>
 #include <QtGui/QBrush>
@@ -213,6 +215,8 @@ static std::vector<std::shared_ptr<GstMasterHub>> g_master_hubs;
 class GstMasterDockWidget;
 static GstMasterDockWidget *g_dock_widget = nullptr;
 static void stop_destination(GstMasterHub *hub, GstDestination *dest);
+static void schedule_rtsp_source_refresh();
+static void refresh_dock_table();
 
 /* --------------------------------------------------------------------------
  * Persistence & Telemetry Helpers
@@ -263,7 +267,7 @@ static void export_dock_status_json()
 	rootObj["timestamp"] = QDateTime::currentDateTime().toString(Qt::ISODate);
 	rootObj["master_hubs"] = hubsArray;
 
-	QFile file("/tmp/obs_gstreamer_hubs.json");
+	QFile file(QDir::tempPath() + "/obs_gstreamer_hubs.json");
 	if (file.open(QIODevice::WriteOnly)) {
 		file.write(QJsonDocument(rootObj).toJson(QJsonDocument::Indented));
 		file.close();
@@ -628,24 +632,7 @@ static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 		dest->is_active = true;
 		export_dock_status_json();
 
-		g_timeout_add(350, [](gpointer) -> gboolean {
-			obs_enum_sources([](void *, obs_source_t *src) -> bool {
-				if (!src) return true;
-				const char *id = obs_source_get_id(src);
-				if (id && (strcmp(id, "gstreamer-source") == 0 || strcmp(id, "gstreamer-source-video") == 0)) {
-					obs_data_t *s = obs_source_get_settings(src);
-					if (s) {
-						const char *pipe = obs_data_get_string(s, "pipeline");
-						if (pipe && strstr(pipe, "rtsp://") != nullptr) {
-							obs_source_update(src, s);
-						}
-						obs_data_release(s);
-					}
-				}
-				return true;
-			}, nullptr);
-			return G_SOURCE_REMOVE;
-		}, nullptr);
+		schedule_rtsp_source_refresh();
 
 		return true;
 	} else if (dest->type == DEST_TYPE_WEBRTC) {
@@ -1415,6 +1402,32 @@ private:
 
 	void updateTcpClientCounts()
 	{
+		bool anyStopped = false;
+		for (auto &dest : m_hub->destinations) {
+			if (!dest->is_active) continue;
+			bool stillActive = false;
+			if (dest->type == DEST_TYPE_RTSP) {
+				stillActive = dest->rtsp_branch && gst_render_hub_is_branch_active(dest->rtsp_branch);
+			} else if (dest->type == DEST_TYPE_CUSTOM) {
+				stillActive = dest->custom_branch && gst_render_hub_is_branch_active(dest->custom_branch);
+			} else if (dest->type == DEST_TYPE_TCPSERVERSINK) {
+				stillActive = dest->tcp_branch && gst_render_hub_is_branch_active(dest->tcp_branch);
+			} else if (dest->type == DEST_TYPE_WEBRTC) {
+				stillActive = dest->webrtc_branch && gst_webrtc_branch_is_active(dest->webrtc_branch);
+			}
+			if (!stillActive) {
+				blog(LOG_WARNING, "[obs-gstreamer-dock] Destination '%s' is no longer active; synchronizing UI state",
+					dest->name.c_str());
+				stop_destination(m_hub.get(), dest.get());
+				anyStopped = true;
+			}
+		}
+		if (anyStopped) {
+			refreshDestList();
+			refresh_dock_table();
+			return;
+		}
+
 		bool changed = false;
 		for (auto &row : m_tcpDescLabels) {
 			if (row.idx >= m_hub->destinations.size()) continue;
@@ -1939,6 +1952,38 @@ private:
 
 	QListWidget *m_hubList;
 };
+
+static void schedule_rtsp_source_refresh()
+{
+	if (!g_dock_widget)
+		return;
+	QPointer<GstMasterDockWidget> dockGuard(g_dock_widget);
+	QTimer::singleShot(350, g_dock_widget, [dockGuard]() {
+		if (!dockGuard)
+			return;
+		obs_enum_sources([](void *, obs_source_t *src) -> bool {
+			if (!src) return true;
+			const char *id = obs_source_get_id(src);
+			if (id && (strcmp(id, "gstreamer-source") == 0 || strcmp(id, "gstreamer-source-video") == 0)) {
+				obs_data_t *s = obs_source_get_settings(src);
+				if (s) {
+					const char *pipe = obs_data_get_string(s, "pipeline");
+					if (pipe && strstr(pipe, "rtsp://") != nullptr) {
+						obs_source_update(src, s);
+					}
+					obs_data_release(s);
+				}
+			}
+			return true;
+		}, nullptr);
+	});
+}
+
+static void refresh_dock_table()
+{
+	if (g_dock_widget)
+		g_dock_widget->refreshTable();
+}
 
 /* --------------------------------------------------------------------------
  * Module Lifecycle Entry Points

@@ -113,6 +113,7 @@ struct gst_master_pipeline
 	ID3D11Device *d3d11_native_device;
 	gst_d3d11_texture_slot_t d3d11_slot;
 	bool d3d11_texture_ready;
+	bool is_d3d11_encoder;
 #endif
 #if HAVE_GST_GL
 	GstGLDisplay *gl_display;
@@ -137,6 +138,7 @@ struct gst_master_pipeline
 	gint pending_error_tasks;
 	GMutex error_task_mutex;
 	GCond error_task_cond;
+	volatile gint refcount;
 	volatile gint destroying;
 
 	gst_master_state_cb state_cb;
@@ -153,6 +155,10 @@ const char *gst_master_pipeline_get_codec(gst_master_pipeline_t *hub);
 GstElement *gst_master_pipeline_get_pipe(gst_master_pipeline_t *hub);
 GstElement *gst_master_pipeline_get_tee(gst_master_pipeline_t *hub);
 GstClock *gst_master_pipeline_get_clock(gst_master_pipeline_t *hub);
+GstElement *gst_master_pipeline_ref_pipe(gst_master_pipeline_t *hub);
+GstClock *gst_master_pipeline_ref_clock(gst_master_pipeline_t *hub);
+gst_master_pipeline_t *gst_master_pipeline_ref(gst_master_pipeline_t *hub);
+void gst_master_pipeline_unref(gst_master_pipeline_t *hub);
 void gst_master_pipeline_destroy(gst_master_pipeline_t *hub);
 
 /* Frame push methods */
@@ -161,7 +167,9 @@ void gst_master_pipeline_push_raw_video(gst_master_pipeline_t *hub, struct video
 
 /* Unified single-pipeline tee branch attachment */
 gst_master_branch_t *gst_master_pipeline_attach_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe);
+gst_master_branch_t *gst_master_pipeline_attach_branch_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
 gst_master_branch_t *gst_master_pipeline_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe);
+gst_master_branch_t *gst_master_pipeline_link_branch_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
 void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch);
 void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active);
 void gst_master_pipeline_set_branch_error_cb(gst_master_pipeline_t *hub, gst_master_branch_t *branch, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);

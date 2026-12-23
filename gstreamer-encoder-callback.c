@@ -211,7 +211,7 @@ static void pipeline_state_change(bool active, void *user_data)
 		return;
 	}
 
-	struct encoder_private_data *priv = (struct encoder_private_data *)obs_encoder_get_type_data(cb->encoder);
+	struct encoder_private_data *priv = (struct encoder_private_data *)obs_obj_get_data(cb->encoder);
 	if (priv)
 	{
 		g_mutex_lock(&priv->lock);
@@ -294,7 +294,7 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 		return NULL;
 	}
 
-	struct encoder_private_data *priv = (struct encoder_private_data *)obs_encoder_get_type_data(cb->encoder);
+	struct encoder_private_data *priv = (struct encoder_private_data *)obs_obj_get_data(cb->encoder);
 	if (priv)
 	{
 		g_mutex_lock(&priv->lock);
@@ -362,7 +362,7 @@ void gst_encoder_callback_destroy(gst_encoder_callback_t *cb)
 
 	if (cb->encoder)
 	{
-		struct encoder_private_data *priv = (struct encoder_private_data *)obs_encoder_get_type_data(cb->encoder);
+		struct encoder_private_data *priv = (struct encoder_private_data *)obs_obj_get_data(cb->encoder);
 		if (priv)
 		{
 			g_mutex_lock(&priv->lock);
