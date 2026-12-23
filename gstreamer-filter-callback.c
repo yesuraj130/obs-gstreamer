@@ -22,6 +22,82 @@ struct gst_filter_callback
 	bool filter_attached;
 };
 
+static GMutex g_active_filters_mutex;
+static GHashTable *g_active_filters = NULL;
+
+static void register_active_filter(obs_source_t *filter)
+{
+	if (!filter) return;
+	g_mutex_lock(&g_active_filters_mutex);
+	if (!g_active_filters)
+		g_active_filters = g_hash_table_new(g_direct_hash, g_direct_equal);
+	g_hash_table_add(g_active_filters, filter);
+	g_mutex_unlock(&g_active_filters_mutex);
+}
+
+static void unregister_active_filter(obs_source_t *filter)
+{
+	if (!filter) return;
+	g_mutex_lock(&g_active_filters_mutex);
+	if (g_active_filters)
+		g_hash_table_remove(g_active_filters, filter);
+	g_mutex_unlock(&g_active_filters_mutex);
+}
+
+static bool is_active_filter(obs_source_t *filter)
+{
+	if (!filter) return false;
+	g_mutex_lock(&g_active_filters_mutex);
+	bool live = g_active_filters && g_hash_table_contains(g_active_filters, filter);
+	g_mutex_unlock(&g_active_filters_mutex);
+	return live;
+}
+
+struct stale_filter_purge_ctx
+{
+	obs_source_t *keep_filter;
+	GPtrArray *stale;
+};
+
+static void collect_stale_filter_cb(obs_source_t *parent, obs_source_t *filter, void *param)
+{
+	UNUSED_PARAMETER(parent);
+	struct stale_filter_purge_ctx *ctx = (struct stale_filter_purge_ctx *)param;
+	if (!ctx || !filter || filter == ctx->keep_filter)
+		return;
+	if (g_strcmp0(obs_source_get_id(filter), "gst_private_filter_callback") != 0)
+		return;
+	if (is_active_filter(filter))
+		return;
+	obs_source_t *ref = obs_source_get_ref(filter);
+	if (ref)
+		g_ptr_array_add(ctx->stale, ref);
+}
+
+static void purge_stale_filter_taps(obs_source_t *target, obs_source_t *keep_filter)
+{
+	if (!target) return;
+	struct stale_filter_purge_ctx ctx;
+	ctx.keep_filter = keep_filter;
+	ctx.stale = g_ptr_array_new();
+
+	obs_source_enum_filters(target, collect_stale_filter_cb, &ctx);
+
+	if (ctx.stale->len > 0)
+	{
+		for (guint i = 0; i < ctx.stale->len; i++)
+		{
+			obs_source_t *stale = (obs_source_t *)g_ptr_array_index(ctx.stale, i);
+			obs_source_filter_remove(target, stale);
+			obs_source_release(stale);
+		}
+		blog(LOG_INFO, "[obs-gstreamer-filter-callback] Purged %u stale 'Master Pipeline Filter Tap' filter(s) from '%s'",
+			ctx.stale->len, obs_source_get_name_safe(target, "unnamed"));
+	}
+
+	g_ptr_array_unref(ctx.stale);
+}
+
 struct filter_private_data
 {
 	obs_source_t *source;
@@ -352,6 +428,13 @@ void gstreamer_filter_callback_register(void)
 
 void gstreamer_filter_callback_unregister(void)
 {
+	g_mutex_lock(&g_active_filters_mutex);
+	if (g_active_filters && g_hash_table_size(g_active_filters) == 0)
+	{
+		g_hash_table_destroy(g_active_filters);
+		g_active_filters = NULL;
+	}
+	g_mutex_unlock(&g_active_filters_mutex);
 }
 
 static void pipeline_state_change(bool active, void *user_data)
@@ -398,6 +481,7 @@ static void pipeline_state_change(bool active, void *user_data)
 
 	if (active && !attached)
 	{
+		purge_stale_filter_taps(target_ref, filter_ref);
 		obs_source_filter_add(target_ref, filter_ref);
 		obs_source_inc_active(target_ref);
 		g_mutex_lock(&cb->hook_mutex);
@@ -475,6 +559,8 @@ gst_filter_callback_t *gst_filter_callback_create(gst_source_type_t type, const 
 		return NULL;
 	}
 
+	purge_stale_filter_taps(target, NULL);
+
 	struct obs_video_info ovi = {};
 	if (!obs_get_video_info(&ovi))
 	{
@@ -540,6 +626,7 @@ gst_filter_callback_t *gst_filter_callback_create(gst_source_type_t type, const 
 
 	cb->filter = filter;
 	cb->target = target;
+	register_active_filter(filter);
 	g_atomic_int_set(&cb->hook_active, 0);
 	cb->filter_attached = false;
 
@@ -620,7 +707,11 @@ void gst_filter_callback_destroy(gst_filter_callback_t *cb)
 		gst_master_pipeline_destroy(pipeline);
 	}
 
-	if (filter) obs_source_release(filter);
+	if (filter)
+	{
+		unregister_active_filter(filter);
+		obs_source_release(filter);
+	}
 	if (target) obs_source_release(target);
 	g_cond_clear(&cb->idle_cond);
 	g_mutex_clear(&cb->hook_op_mutex);
