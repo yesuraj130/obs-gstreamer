@@ -678,6 +678,24 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 		g_atomic_int_set(&hub->gl_slot.in_use, 0);
 #endif
 	}
+	else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS)
+	{
+		gst_master_branch_t *owner = NULL;
+		g_mutex_lock(&hub->branch_mutex);
+		owner = find_owning_branch_locked(hub, GST_MESSAGE_SRC(msg));
+		if (owner)
+			gst_master_branch_ref(owner);
+		g_mutex_unlock(&hub->branch_mutex);
+
+		if (owner)
+		{
+			blog(LOG_WARNING, "[obs-gstreamer-master] Isolated EOS in branch '%s' (element '%s') — master pipeline unaffected",
+				owner->name ? owner->name : "branch",
+				GST_MESSAGE_SRC(msg) ? GST_ELEMENT_NAME(GST_MESSAGE_SRC(msg)) : "unknown");
+			gst_master_branch_unref(owner);
+			return GST_BUS_DROP;
+		}
+	}
 	else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_WARNING)
 	{
 		GError *err = NULL;
@@ -1478,7 +1496,7 @@ static bool push_d3d11_texture(gst_master_pipeline_t *hub, gs_texture_t *texture
 	ID3D11Texture2D *push_tex = (slot->gst_texture) ? slot->gst_texture : slot->texture;
 	ID3D11Texture2D_AddRef(push_tex);
 	GstMemory *memory = gst_d3d11_allocator_alloc_wrapped(
-		GST_D3D11_ALLOCATOR(allocator), hub->d3d11_device, (ID3D11Resource *)push_tex,
+		GST_D3D11_ALLOCATOR(allocator), hub->d3d11_device, push_tex,
 		GST_VIDEO_INFO_SIZE(&info), slot, d3d11_texture_slot_release_notify);
 	gst_object_unref(allocator);
 	if (!memory)
@@ -2647,6 +2665,47 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 		if (hub->pipe) gst_object_unref(hub->pipe);
 		hub->pipe = NULL;
 		hub->gpu_input = false;
+#if HAVE_GST_D3D11
+		destroy_d3d11_texture_slot(hub);
+		if (hub->d3d11_device)
+		{
+			gst_object_unref(hub->d3d11_device);
+			hub->d3d11_device = NULL;
+		}
+		if (hub->d3d11_native_device)
+		{
+			ID3D11Device_Release(hub->d3d11_native_device);
+			hub->d3d11_native_device = NULL;
+		}
+		hub->d3d11_texture_ready = false;
+#endif
+#if HAVE_GST_GL
+		destroy_gl_texture_slot(hub);
+		if (hub->gl_context)
+		{
+			gst_object_unref(hub->gl_context);
+			hub->gl_context = NULL;
+		}
+		if (hub->gl_app_context)
+		{
+			gst_object_unref(hub->gl_app_context);
+			hub->gl_app_context = NULL;
+		}
+		if (hub->gl_display)
+		{
+			gst_object_unref(hub->gl_display);
+			hub->gl_display = NULL;
+		}
+		hub->gl_texture_ready = false;
+		hub->gl_rgb_pipeline = false;
+#endif
+		if (hub->selected_encoder)
+		{
+			bfree(hub->selected_encoder);
+			hub->selected_encoder = NULL;
+		}
+		const char *cpu_enc = gst_master_pipeline_select_encoder(encoder_type, hub->video_codec, false);
+		hub->selected_encoder = bstrdup(cpu_enc);
 
 		hub->pipe = create_master_encoder_pipeline(hub, custom_master_pipe, encoder_type, bitrate_kbps, keyint_sec);
 		if (!hub->pipe)

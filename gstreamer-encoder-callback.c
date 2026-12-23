@@ -326,6 +326,19 @@ gst_encoder_callback_t *gst_encoder_callback_create(gst_source_type_t type, cons
 		cb->view = obs_view_create();
 		obs_view_set_source(cb->view, 0, cb->source);
 		cb->custom_video = obs_view_add(cb->view);
+		if (!cb->custom_video)
+		{
+			blog(LOG_ERROR, "[obs-gstreamer-encoder-callback] Failed to create view video output");
+			obs_view_destroy(cb->view);
+			cb->view = NULL;
+			obs_output_release(cb->output);
+			obs_encoder_release(cb->encoder);
+			gst_master_pipeline_destroy(cb->pipeline);
+			if (cb->source) obs_source_release(cb->source);
+			g_mutex_clear(&cb->state_mutex);
+			bfree(cb);
+			return NULL;
+		}
 		obs_output_set_media(cb->output, cb->custom_video, obs_get_audio());
 	}
 

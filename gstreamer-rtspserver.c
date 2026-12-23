@@ -129,9 +129,13 @@ static gboolean hub_rtsp_media_unprepare(GstRTSPMedia *media)
 		gst_master_pipeline_detach_branch(hub, branch);
 
 	/* Ensure branch_bin is detached from hub_pipe before dummy pipeline swap */
-	if (hub_pipe && branch_bin && GST_OBJECT_PARENT(branch_bin) == GST_OBJECT(hub_pipe)) {
-		gst_element_set_state(branch_bin, GST_STATE_NULL);
-		gst_bin_remove(GST_BIN(hub_pipe), branch_bin);
+	if (hub_pipe && branch_bin) {
+		GstObject *parent = gst_object_get_parent(GST_OBJECT(branch_bin));
+		if (parent == GST_OBJECT(hub_pipe)) {
+			gst_element_set_state(branch_bin, GST_STATE_NULL);
+			gst_bin_remove(GST_BIN(hub_pipe), branch_bin);
+		}
+		if (parent) gst_object_unref(parent);
 	}
 
 	/* Leave every GstRTSPStream cleanly from hub->pipe so no elements remain orphaned */
@@ -143,8 +147,10 @@ static gboolean hub_rtsp_media_unprepare(GstRTSPMedia *media)
 				gst_rtsp_stream_leave_bin(stream, GST_BIN(hub_pipe), rtpbin);
 		}
 		gst_element_set_state(rtpbin, GST_STATE_NULL);
-		if (GST_OBJECT_PARENT(rtpbin) == GST_OBJECT(hub_pipe))
+		GstObject *rtp_parent = gst_object_get_parent(GST_OBJECT(rtpbin));
+		if (rtp_parent == GST_OBJECT(hub_pipe))
 			gst_bin_remove(GST_BIN(hub_pipe), rtpbin);
+		if (rtp_parent) gst_object_unref(rtp_parent);
 	}
 
 	/* Swap media onto a dummy pipeline so parent unprepare never sets hub->pipe to NULL */
@@ -179,6 +185,51 @@ static void hub_rtsp_media_finalize(GObject *object)
 	G_OBJECT_CLASS(hub_rtsp_media_parent_class)->finalize(object);
 }
 
+static gboolean hub_rtsp_media_element_belongs_to(GstObject *src, GstElement *container)
+{
+	if (!src || !container) return FALSE;
+	GstObject *cur = gst_object_ref(src);
+	gboolean belongs = FALSE;
+	while (cur) {
+		if (cur == GST_OBJECT(container)) {
+			belongs = TRUE;
+			break;
+		}
+		GstObject *parent = gst_object_get_parent(cur);
+		gst_object_unref(cur);
+		cur = parent;
+	}
+	if (cur) gst_object_unref(cur);
+	return belongs;
+}
+
+static gboolean hub_rtsp_media_handle_message(GstRTSPMedia *media, GstMessage *message)
+{
+	GstMessageType type = GST_MESSAGE_TYPE(message);
+	if (type == GST_MESSAGE_ERROR || type == GST_MESSAGE_WARNING || type == GST_MESSAGE_EOS) {
+		HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
+		g_mutex_lock(&self->lock);
+		GstElement *branch_bin = self->branch_bin ? gst_object_ref(self->branch_bin) : NULL;
+		GstElement *rtpbin = self->rtpbin ? gst_object_ref(self->rtpbin) : NULL;
+		g_mutex_unlock(&self->lock);
+
+		GstObject *src = GST_MESSAGE_SRC(message);
+		gboolean ours = hub_rtsp_media_element_belongs_to(src, branch_bin) ||
+		                hub_rtsp_media_element_belongs_to(src, rtpbin);
+
+		if (branch_bin) gst_object_unref(branch_bin);
+		if (rtpbin) gst_object_unref(rtpbin);
+
+		/* Never let gst-rtsp-server react to shared-pipeline errors/warnings/EOS
+		 * from neighboring branches or shut down hub->pipe; branch errors are
+		 * isolated and detached via master_bus_sync_handler -> hub_rtsp_media_error_cb. */
+		if (!ours || type == GST_MESSAGE_ERROR || type == GST_MESSAGE_EOS)
+			return TRUE;
+	}
+
+	return GST_RTSP_MEDIA_CLASS(hub_rtsp_media_parent_class)->handle_message(media, message);
+}
+
 static gboolean hub_rtsp_media_suspend(GstRTSPMedia *media)
 {
 	UNUSED_PARAMETER(media);
@@ -193,6 +244,7 @@ static void hub_rtsp_media_class_init(HubRTSPMediaClass *klass)
 
 	gobject_class->finalize = hub_rtsp_media_finalize;
 	media_class->create_rtpbin = hub_rtsp_media_create_rtpbin;
+	media_class->handle_message = hub_rtsp_media_handle_message;
 	media_class->suspend = hub_rtsp_media_suspend;
 	media_class->unprepare = hub_rtsp_media_unprepare;
 }
@@ -483,7 +535,11 @@ static struct gst_hub_server_entry *get_or_create_rtsp_server(const char *servic
 	gst_rtsp_server_set_service(server, srv);
 
 	GstRTSPMountPoints *mounts = gst_rtsp_server_get_mount_points(server);
-	guint source_id = gst_rtsp_server_attach(server, g_rtsp_context);
+	g_mutex_lock(&g_rtsp_ctx_mutex);
+	GMainContext *ctx = g_rtsp_context ? g_main_context_ref(g_rtsp_context) : NULL;
+	g_mutex_unlock(&g_rtsp_ctx_mutex);
+	guint source_id = gst_rtsp_server_attach(server, ctx);
+	if (ctx) g_main_context_unref(ctx);
 	if (source_id == 0) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach RTSP server on port %s", srv);
 		gst_object_unref(mounts);
@@ -525,9 +581,13 @@ static void release_rtsp_server(struct gst_hub_server_entry *entry)
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Stopping RTSP server on port %s", entry->service);
 
 	if (entry->source_id > 0) {
-		if (g_rtsp_context) {
-			GSource *source = g_main_context_find_source_by_id(g_rtsp_context, entry->source_id);
+		g_mutex_lock(&g_rtsp_ctx_mutex);
+		GMainContext *ctx = g_rtsp_context ? g_main_context_ref(g_rtsp_context) : NULL;
+		g_mutex_unlock(&g_rtsp_ctx_mutex);
+		if (ctx) {
+			GSource *source = g_main_context_find_source_by_id(ctx, entry->source_id);
 			if (source) g_source_destroy(source);
+			g_main_context_unref(ctx);
 		} else {
 			g_source_remove(entry->source_id);
 		}
@@ -1338,7 +1398,7 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 			if (branch->server_entry && branch->server_entry->mounts && branch->mount_point) {
 				gst_rtsp_mount_points_remove_factory(branch->server_entry->mounts, branch->mount_point);
 			}
-			HUB_RTSP_MEDIA_FACTORY *hf = HUB_RTSP_MEDIA_FACTORY(branch->factory);
+			HubRTSPMediaFactory *hf = HUB_RTSP_MEDIA_FACTORY(branch->factory);
 			g_mutex_lock(&hf->lock);
 			hf->hub = NULL;
 			g_mutex_unlock(&hf->lock);
@@ -1401,7 +1461,12 @@ void gst_render_hub_stop_branch(struct gst_hub_branch *branch)
 
 bool gst_render_hub_is_branch_active(const struct gst_hub_branch *branch)
 {
-	return branch != NULL && branch->active;
+	if (!branch) return false;
+	struct gst_hub_branch *mutable_branch = (struct gst_hub_branch *)branch;
+	g_mutex_lock(&mutable_branch->lock);
+	bool is_active = mutable_branch->active;
+	g_mutex_unlock(&mutable_branch->lock);
+	return is_active;
 }
 
 int gst_render_hub_get_branch_client_count(const struct gst_hub_branch *branch)

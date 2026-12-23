@@ -217,32 +217,63 @@ done_in_flight:
 static void filter_cb_post_rendered_handler(void *param)
 {
 	gst_filter_callback_t *cb = (gst_filter_callback_t *)param;
-	if (!cb || !g_atomic_int_get(&cb->hook_active) || !cb->filter || !cb->target) return;
+	if (!cb) return;
 
-	struct filter_private_data *data = (struct filter_private_data *)obs_obj_get_data(cb->filter);
-	if (!data) return;
+	g_mutex_lock(&cb->hook_mutex);
+	if (cb->destroying || !g_atomic_int_get(&cb->hook_active) || !cb->filter || !cb->target)
+	{
+		g_mutex_unlock(&cb->hook_mutex);
+		return;
+	}
+	obs_source_t *filter_ref = obs_source_get_ref(cb->filter);
+	obs_source_t *target_ref = obs_source_get_ref(cb->target);
+	g_mutex_unlock(&cb->hook_mutex);
+
+	if (!filter_ref || !target_ref)
+	{
+		if (filter_ref) obs_source_release(filter_ref);
+		if (target_ref) obs_source_release(target_ref);
+		return;
+	}
+
+	struct filter_private_data *data = (struct filter_private_data *)obs_obj_get_data(filter_ref);
+	if (!data)
+	{
+		obs_source_release(target_ref);
+		obs_source_release(filter_ref);
+		return;
+	}
 
 	g_mutex_lock(&data->lock);
 	bool is_active = data->active && !data->destroying && data->pipeline != NULL;
+	if (is_active)
+		data->in_flight++;
 	g_mutex_unlock(&data->lock);
-	if (!is_active) return;
+	if (!is_active)
+	{
+		obs_source_release(target_ref);
+		obs_source_release(filter_ref);
+		return;
+	}
 
 	uint64_t cur_frame_time = obs_get_video_frame_time();
 
 	// Case 1: Target was already rendered during this frame tick by Program, Studio Mode Preview, or a Projector
 	if (cur_frame_time != 0 && data->last_frame_time == cur_frame_time)
 	{
-		return;
+		goto done_in_flight;
 	}
 
 	// Case 2: Target is non-active (not rendered anywhere this tick). Render manually offscreen.
-	if (data->width == 0 || data->height == 0) return;
+	if (data->width == 0 || data->height == 0)
+		goto done_in_flight;
 
 	if (!data->scratch_texrender)
 	{
 		enum gs_color_format tex_fmt = (data->format != GS_UNKNOWN) ? data->format : get_device_native_color_format();
 		data->scratch_texrender = gs_texrender_create(tex_fmt, GS_ZS_NONE);
-		if (!data->scratch_texrender) return;
+		if (!data->scratch_texrender)
+			goto done_in_flight;
 	}
 
 	gs_texrender_reset(data->scratch_texrender);
@@ -254,10 +285,20 @@ static void filter_cb_post_rendered_handler(void *param)
 		gs_ortho(0.0f, (float)data->width, 0.0f, (float)data->height, -100.0f, 100.0f);
 
 		// Calling obs_source_video_render on target automatically triggers its filter callback!
-		obs_source_video_render(cb->target);
+		obs_source_video_render(target_ref);
 
 		gs_texrender_end(data->scratch_texrender);
 	}
+
+done_in_flight:
+	g_mutex_lock(&data->lock);
+	data->in_flight--;
+	if (data->in_flight == 0)
+		g_cond_broadcast(&data->idle_cond);
+	g_mutex_unlock(&data->lock);
+
+	obs_source_release(target_ref);
+	obs_source_release(filter_ref);
 }
 
 static void filter_cb_render_handler(void *param, uint32_t cx, uint32_t cy)

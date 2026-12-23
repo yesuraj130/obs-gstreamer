@@ -632,7 +632,16 @@ static void idle_teardown_free(gpointer data)
 	g_free(ctx);
 }
 
-static void remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_session *session);
+static SoupServerMessage *remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_session *session);
+
+static void reply_pending_msg_error(SoupServer *server, SoupServerMessage *msg)
+{
+	if (!msg)
+		return;
+	soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
+	compat_soup_server_message_unpause(server, msg);
+	g_object_unref(msg);
+}
 
 static void detach_master_branch_if_idle(struct gstreamer_webrtc *webrtc)
 {
@@ -660,17 +669,26 @@ static gboolean idle_teardown(gpointer user_data)
 {
 	struct idle_teardown *ctx = user_data;
 	bool check_detach = false;
+	SoupServerMessage *pending_msg = NULL;
+	SoupServer *server = NULL;
 
 	g_mutex_lock(&ctx->webrtc->sessions_lock);
 	struct whep_session *session = g_hash_table_lookup(ctx->webrtc->sessions, ctx->id);
 	if (session) {
-		remove_session_locked(ctx->webrtc, session);
+		pending_msg = remove_session_locked(ctx->webrtc, session);
+		if (pending_msg && ctx->webrtc->server)
+			server = g_object_ref(ctx->webrtc->server);
 		guint remaining = g_hash_table_size(ctx->webrtc->sessions);
 		blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC viewer '%s' disconnected (remaining=%u)",
 			ctx->id, remaining);
 		check_detach = (remaining == 0 && ctx->webrtc->master_branch != NULL);
 	}
 	g_mutex_unlock(&ctx->webrtc->sessions_lock);
+
+	if (pending_msg) {
+		reply_pending_msg_error(server, pending_msg);
+		g_clear_object(&server);
+	}
 
 	if (check_detach)
 		detach_master_branch_if_idle(ctx->webrtc);
@@ -810,8 +828,12 @@ static gpointer cleanup_elements_thread(gpointer data)
 		}
 		if (queue_sink)
 			gst_object_unref(queue_sink);
+		if (c->owner)
+			g_mutex_lock(&c->owner->branch_lifecycle_mutex);
 		if (c->tee)
 			gst_element_release_request_pad(c->tee, c->tee_pad);
+		if (c->owner)
+			g_mutex_unlock(&c->owner->branch_lifecycle_mutex);
 		gst_object_unref(c->tee_pad);
 	}
 
@@ -828,24 +850,26 @@ static gpointer cleanup_elements_thread(gpointer data)
 		gst_object_unref(c->sinkpad);
 	}
 
-	if (c->webrtcbin) {
-		gst_element_set_state(c->webrtcbin, GST_STATE_NULL);
-		if (c->pipe && GST_OBJECT_PARENT(c->webrtcbin) == GST_OBJECT(c->pipe))
-			gst_bin_remove(GST_BIN(c->pipe), c->webrtcbin);
-		gst_object_unref(c->webrtcbin);
+	if (c->owner)
+		g_mutex_lock(&c->owner->branch_lifecycle_mutex);
+	GstElement **elements[] = { &c->webrtcbin, &c->errorignore, &c->queue };
+	for (guint i = 0; i < G_N_ELEMENTS(elements); i++) {
+		GstElement *elem = *elements[i];
+		if (!elem)
+			continue;
+		gst_element_set_state(elem, GST_STATE_NULL);
+		if (c->pipe) {
+			GstObject *parent = gst_object_get_parent(GST_OBJECT(elem));
+			if (parent == GST_OBJECT(c->pipe))
+				gst_bin_remove(GST_BIN(c->pipe), elem);
+			if (parent)
+				gst_object_unref(parent);
+		}
+		gst_object_unref(elem);
+		*elements[i] = NULL;
 	}
-	if (c->errorignore) {
-		gst_element_set_state(c->errorignore, GST_STATE_NULL);
-		if (c->pipe && GST_OBJECT_PARENT(c->errorignore) == GST_OBJECT(c->pipe))
-			gst_bin_remove(GST_BIN(c->pipe), c->errorignore);
-		gst_object_unref(c->errorignore);
-	}
-	if (c->queue) {
-		gst_element_set_state(c->queue, GST_STATE_NULL);
-		if (c->pipe && GST_OBJECT_PARENT(c->queue) == GST_OBJECT(c->pipe))
-			gst_bin_remove(GST_BIN(c->pipe), c->queue);
-		gst_object_unref(c->queue);
-	}
+	if (c->owner)
+		g_mutex_unlock(&c->owner->branch_lifecycle_mutex);
 	if (c->tee)
 		gst_object_unref(c->tee);
 	if (c->pipe)
@@ -863,7 +887,7 @@ static gpointer cleanup_elements_thread(gpointer data)
 	return NULL;
 }
 
-static void remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_session *session)
+static SoupServerMessage *remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_session *session)
 {
 	// 1. Disconnect any signal callbacks on webrtcbin
 	if (session->webrtcbin) {
@@ -913,7 +937,10 @@ static void remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_s
 
 	blog(LOG_INFO, "[obs-gstreamer] WebRTC session %s removed", session->id);
 	g_hash_table_steal(webrtc->sessions, session->id);
+	SoupServerMessage *pending_msg = session->pending_msg;
+	session->pending_msg = NULL;
 	session_free(session);
+	return pending_msg;
 }
 
 static void discard_unregistered_session(struct gstreamer_webrtc *webrtc,
@@ -1365,13 +1392,23 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 			if (g_hash_table_iter_next(&iter, &key, &value))
 				evict = value;
 		}
+		SoupServerMessage *evict_pending_msg = NULL;
+		SoupServer *evict_server = NULL;
 		if (evict) {
 			blog(LOG_INFO, "[obs-gstreamer] WHEP POST: evicting stale session %s to free slot", evict->id);
-			remove_session_locked(webrtc, evict);
+			evict_pending_msg = remove_session_locked(webrtc, evict);
+			if (evict_pending_msg && webrtc->server)
+				evict_server = g_object_ref(webrtc->server);
 			count = g_hash_table_size(webrtc->sessions);
 		}
+		g_mutex_unlock(&webrtc->sessions_lock);
+		if (evict_pending_msg) {
+			reply_pending_msg_error(evict_server, evict_pending_msg);
+			g_clear_object(&evict_server);
+		}
+	} else {
+		g_mutex_unlock(&webrtc->sessions_lock);
 	}
-	g_mutex_unlock(&webrtc->sessions_lock);
 	if (count >= MAX_SESSIONS) {
 		blog(LOG_WARNING, "[obs-gstreamer] WHEP POST: session limit reached (%d) -> 503", MAX_SESSIONS);
 		soup_server_message_set_status(msg, SOUP_STATUS_SERVICE_UNAVAILABLE, NULL);
@@ -1436,10 +1473,23 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 
 	// Build the RTP branch under branch_lifecycle_mutex so webrtc->pipe cannot be detached/changed concurrently.
 	g_mutex_lock(&webrtc->branch_lifecycle_mutex);
-	gst_bin_add(GST_BIN(webrtc->pipe), session->queue);
-	if (session->errorignore)
-		gst_bin_add(GST_BIN(webrtc->pipe), session->errorignore);
-	gst_bin_add(GST_BIN(webrtc->pipe), session->webrtcbin);
+	if (!webrtc->pipe || !webrtc->tee) {
+		blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: pipeline/tee unavailable -> 500");
+		discard_unregistered_session(webrtc, session);
+		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
+		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
+		return;
+	}
+	bool added = gst_bin_add(GST_BIN(webrtc->pipe), session->queue) &&
+	             (!session->errorignore || gst_bin_add(GST_BIN(webrtc->pipe), session->errorignore)) &&
+	             gst_bin_add(GST_BIN(webrtc->pipe), session->webrtcbin);
+	if (!added) {
+		blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: failed to add viewer elements to pipeline -> 500");
+		discard_unregistered_session(webrtc, session);
+		g_mutex_unlock(&webrtc->branch_lifecycle_mutex);
+		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
+		return;
+	}
 
 	gchar *offer_text = g_strndup(body->data, size);
 	GstSDPMessage *offer_sdp = NULL;
@@ -1724,16 +1774,25 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 	session = g_hash_table_lookup(webrtc->sessions, ctx->session_id);
 	GstElement *session_webrtcbin = session && session->webrtcbin
 		? gst_object_ref(session->webrtcbin) : NULL;
+	bool tctx_consumed = false;
 	if (session_webrtcbin) {
-		session->answer_ctx = answer_ctx_ref(ctx);
-		session->pending_msg = g_object_ref(msg);
-		session->timeout_id = webrtc_timeout_add_seconds(
+		tctx_consumed = true;
+		guint timeout_id = webrtc_timeout_add_seconds(
 			webrtc, ANSWER_TIMEOUT_SECONDS, answer_timeout, tctx, timeout_ctx_free);
-		compat_soup_server_message_pause(webrtc->server, msg);
+		if (timeout_id != 0) {
+			session->answer_ctx = answer_ctx_ref(ctx);
+			session->pending_msg = g_object_ref(msg);
+			session->timeout_id = timeout_id;
+			compat_soup_server_message_pause(webrtc->server, msg);
+		} else {
+			g_object_unref(session_webrtcbin);
+			session_webrtcbin = NULL;
+		}
 	}
 	g_mutex_unlock(&webrtc->sessions_lock);
 	if (!session_webrtcbin) {
-		timeout_ctx_free(tctx);
+		if (!tctx_consumed)
+			timeout_ctx_free(tctx);
 		answer_ctx_unref(ctx);
 		gst_webrtc_session_description_free(offer);
 		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
@@ -1758,6 +1817,8 @@ static void whep_delete(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg,
 		id++;
 
 	bool check_detach = false;
+	SoupServerMessage *pending_msg = NULL;
+	SoupServer *server = NULL;
 
 	g_mutex_lock(&webrtc->sessions_lock);
 	struct whep_session *session = g_hash_table_lookup(webrtc->sessions, id);
@@ -1767,12 +1828,19 @@ static void whep_delete(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg,
 		return;
 	}
 
-	remove_session_locked(webrtc, session);
+	pending_msg = remove_session_locked(webrtc, session);
+	if (pending_msg && webrtc->server)
+		server = g_object_ref(webrtc->server);
 	guint remaining = g_hash_table_size(webrtc->sessions);
 	blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC viewer '%s' disconnected (remaining=%u)",
 		id, remaining);
 	check_detach = (remaining == 0 && webrtc->master_branch != NULL);
 	g_mutex_unlock(&webrtc->sessions_lock);
+
+	if (pending_msg) {
+		reply_pending_msg_error(server, pending_msg);
+		g_clear_object(&server);
+	}
 
 	if (check_detach)
 		detach_master_branch_if_idle(webrtc);
@@ -2279,16 +2347,27 @@ void gstreamer_webrtc_destroy(struct gstreamer_webrtc *webrtc)
 		g_thread_join(webrtc->loop_thread);
 		webrtc->loop_thread = NULL;
 	}
+	GPtrArray *pending_msgs = g_ptr_array_new();
+	SoupServer *server_ref = NULL;
 	g_mutex_lock(&webrtc->sessions_lock);
+	if (webrtc->server)
+		server_ref = g_object_ref(webrtc->server);
 	while (g_hash_table_size(webrtc->sessions) > 0) {
 		GHashTableIter iter;
 		gpointer key, value;
 		g_hash_table_iter_init(&iter, webrtc->sessions);
 		if (!g_hash_table_iter_next(&iter, &key, &value))
 			break;
-		remove_session_locked(webrtc, value);
+		SoupServerMessage *pmsg = remove_session_locked(webrtc, value);
+		if (pmsg)
+			g_ptr_array_add(pending_msgs, pmsg);
 	}
 	g_mutex_unlock(&webrtc->sessions_lock);
+
+	for (guint i = 0; i < pending_msgs->len; i++)
+		reply_pending_msg_error(server_ref, (SoupServerMessage *)g_ptr_array_index(pending_msgs, i));
+	g_ptr_array_unref(pending_msgs);
+	g_clear_object(&server_ref);
 
 	/* Wait for any in-flight viewer teardown threads before clearing pipe/tee references */
 	g_mutex_lock(&webrtc->teardown_mutex);
