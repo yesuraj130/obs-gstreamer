@@ -37,6 +37,17 @@ struct gstreamer_source_data
 	bool use_timestamps_video; //cached settings flags (since accessed in hot path)
 	bool use_timestamps_audio;
 	bool clear_on_end;
+
+	GMutex state_mutex;
+	GMutex retry_mutex;
+	GCond retry_cond;
+	GThread *retry_thread;
+	bool retry_enabled;
+	bool retry_allow;
+	bool retry_pending;
+	bool retry_cancel;
+	guint retry_timeout_ms;
+	uint64_t retry_gen;
 	
 	GstCaps *last_video_caps; // Cached Video Format State (Calculated ONLY on caps change)
 	GstVideoInfo v_info;
@@ -48,9 +59,152 @@ struct gstreamer_source_data
 	struct obs_source_audio cached_audio; // Pre-filled audio packet template
 };
 
+#define DEFAULT_RETRY_TIMEOUT_MS 2000
+#define MIN_RETRY_TIMEOUT_MS 100
+#define MAX_RETRY_TIMEOUT_MS 600000
+
+static void stop_locked(struct gstreamer_source_data *data);
+static bool start_locked(struct gstreamer_source_data *data, obs_data_t *settings, bool from_retry);
+
+static guint parse_retry_timeout_ms(const char *str)
+{
+	if (!str) return DEFAULT_RETRY_TIMEOUT_MS;
+	while (*str == ' ' || *str == '\t' || *str == '\r' || *str == '\n')
+		str++;
+	if (!*str) return DEFAULT_RETRY_TIMEOUT_MS;
+
+	char *end = NULL;
+	gint64 val = g_ascii_strtoll(str, &end, 10);
+	if (end == str) return DEFAULT_RETRY_TIMEOUT_MS;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0') return DEFAULT_RETRY_TIMEOUT_MS;
+	if (val < MIN_RETRY_TIMEOUT_MS) return MIN_RETRY_TIMEOUT_MS;
+	if (val > MAX_RETRY_TIMEOUT_MS) return MAX_RETRY_TIMEOUT_MS;
+	return (guint)val;
+}
+
 static inline const char *get_gstreamer_source_name(obs_source_t *source)
 {
 	return obs_source_get_name_safe(source, "gstreamer-source");
+}
+
+static gpointer retry_thread_func(gpointer user_data)
+{
+	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
+
+	g_mutex_lock(&data->retry_mutex);
+	while (!data->retry_cancel)
+	{
+		while (!data->retry_pending && !data->retry_cancel)
+			g_cond_wait(&data->retry_cond, &data->retry_mutex);
+		if (data->retry_cancel) break;
+
+		guint timeout_ms = data->retry_timeout_ms ? data->retry_timeout_ms : DEFAULT_RETRY_TIMEOUT_MS;
+		gint64 end_time = g_get_monotonic_time() + ((gint64)timeout_ms * G_TIME_SPAN_MILLISECOND);
+		while (!data->retry_cancel && g_get_monotonic_time() < end_time)
+			g_cond_wait_until(&data->retry_cond, &data->retry_mutex, end_time);
+		if (data->retry_cancel) break;
+
+		data->retry_pending = false;
+		uint64_t my_gen = data->retry_gen;
+		g_mutex_unlock(&data->retry_mutex);
+
+		g_mutex_lock(&data->state_mutex);
+		g_mutex_lock(&data->retry_mutex);
+		bool aborted = (data->retry_cancel || !data->retry_allow || data->retry_gen != my_gen);
+		g_mutex_unlock(&data->retry_mutex);
+
+		if (aborted)
+		{
+			g_mutex_unlock(&data->state_mutex);
+			g_mutex_lock(&data->retry_mutex);
+			break;
+		}
+
+		obs_data_t *settings = obs_source_get_settings(data->gstreamer_source);
+		if (settings)
+		{
+			blog(LOG_INFO, "[obs-gstreamer-source] %s: Retrying pipeline",
+					get_gstreamer_source_name(data->gstreamer_source));
+			bool need_retry = !start_locked(data, settings, true);
+			obs_data_release(settings);
+
+			if (need_retry)
+			{
+				g_mutex_lock(&data->retry_mutex);
+				if (data->retry_allow && !data->retry_cancel && data->retry_gen == my_gen)
+					data->retry_pending = true;
+				g_mutex_unlock(&data->retry_mutex);
+			}
+		}
+		g_mutex_unlock(&data->state_mutex);
+
+		g_mutex_lock(&data->retry_mutex);
+	}
+	g_mutex_unlock(&data->retry_mutex);
+	return NULL;
+}
+
+static void schedule_retry(struct gstreamer_source_data *data)
+{
+	if (!data) return;
+
+	bool scheduled = false;
+	guint timeout_ms = DEFAULT_RETRY_TIMEOUT_MS;
+
+	g_mutex_lock(&data->retry_mutex);
+	if (data->retry_allow && !data->retry_cancel && !data->retry_pending)
+	{
+		data->retry_pending = true;
+		timeout_ms = data->retry_timeout_ms ? data->retry_timeout_ms : DEFAULT_RETRY_TIMEOUT_MS;
+		if (!data->retry_thread)
+		{
+			data->retry_thread = g_thread_new("gst-src-retry", retry_thread_func, data);
+			if (!data->retry_thread)
+			{
+				data->retry_pending = false;
+				blog(LOG_ERROR, "[obs-gstreamer-source] %s: Failed to create retry thread",
+						get_gstreamer_source_name(data->gstreamer_source));
+			}
+			else
+			{
+				scheduled = true;
+			}
+		}
+		else
+		{
+			g_cond_broadcast(&data->retry_cond);
+			scheduled = true;
+		}
+	}
+	g_mutex_unlock(&data->retry_mutex);
+
+	if (scheduled)
+	{
+		blog(LOG_INFO, "[obs-gstreamer-source] %s: Scheduling retry in %u ms",
+				get_gstreamer_source_name(data->gstreamer_source), timeout_ms);
+	}
+}
+
+static void cancel_retry(struct gstreamer_source_data *data)
+{
+	if (!data) return;
+
+	g_mutex_lock(&data->retry_mutex);
+	data->retry_allow = false;
+	data->retry_pending = false;
+	data->retry_cancel = true;
+	data->retry_gen++;
+	g_cond_broadcast(&data->retry_cond);
+	GThread *t = data->retry_thread;
+	if (t && t != g_thread_self())
+		data->retry_thread = NULL;
+	else
+		t = NULL;
+	g_mutex_unlock(&data->retry_mutex);
+
+	if (t) g_thread_join(t);
 }
 
 /* --------------------------------------------------------------------------
@@ -86,6 +240,8 @@ static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *message, gpoint
 
 			if (data->clear_on_end) obs_source_output_video(data->gstreamer_source, NULL);
 
+			schedule_retry(data);
+
 			return GST_BUS_DROP;
 		}
 
@@ -112,6 +268,8 @@ static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *message, gpoint
 			blog(LOG_INFO, "[obs-gstreamer-source] %s [%s]: EOS (End of Stream) reached", get_gstreamer_source_name(data->gstreamer_source), src_name);
 
 			if (data->clear_on_end) obs_source_output_video(data->gstreamer_source, NULL);
+
+			schedule_retry(data);
 
 			return GST_BUS_DROP;
 		}
@@ -669,7 +827,7 @@ static void create_pipeline(struct gstreamer_source_data *data, obs_data_t *sett
 	}
 }
 
-static void stop(struct gstreamer_source_data *data)
+static void stop_locked(struct gstreamer_source_data *data)
 {
 	if (!data || !data->pipe) return;
 
@@ -706,11 +864,22 @@ static void stop(struct gstreamer_source_data *data)
 	obs_source_output_video(data->gstreamer_source, NULL);
 }
 
-static void start(struct gstreamer_source_data *data, obs_data_t *settings)
+static void stop(struct gstreamer_source_data *data)
 {
 	if (!data) return;
 
-	stop(data);
+	cancel_retry(data);
+
+	g_mutex_lock(&data->state_mutex);
+	stop_locked(data);
+	g_mutex_unlock(&data->state_mutex);
+}
+
+static bool start_locked(struct gstreamer_source_data *data, obs_data_t *settings, bool from_retry)
+{
+	if (!data || !settings) return true;
+
+	stop_locked(data);
 
 	const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: Starting pipeline", source_name ? source_name : "gstreamer-source");
@@ -721,8 +890,46 @@ static void start(struct gstreamer_source_data *data, obs_data_t *settings)
 	data->clear_on_end = obs_data_get_bool(settings, "clear_on_end");
 	data->obs_media_state = OBS_MEDIA_STATE_OPENING;
 
+	const char *raw_user_pipeline = obs_data_get_string(settings, "pipeline");
+	bool has_pipeline = (raw_user_pipeline && *raw_user_pipeline);
+	bool retry_enabled = obs_data_get_bool(settings, "retry");
+	guint retry_timeout_ms = parse_retry_timeout_ms(obs_data_get_string(settings, "retry_timeout"));
+
+	g_mutex_lock(&data->retry_mutex);
+	data->retry_enabled = retry_enabled;
+	data->retry_timeout_ms = retry_timeout_ms;
+	data->retry_pending = false;
+	if (!from_retry) data->retry_cancel = false;
+	data->retry_allow = (retry_enabled && has_pipeline && !data->retry_cancel);
+	g_mutex_unlock(&data->retry_mutex);
+
 	create_pipeline(data, settings);
-	if (data->pipe) gst_element_set_state(data->pipe, GST_STATE_PLAYING);
+	if (!data->pipe)
+		return !(retry_enabled && has_pipeline);
+
+	GstStateChangeReturn ret = gst_element_set_state(data->pipe, GST_STATE_PLAYING);
+	if (ret == GST_STATE_CHANGE_FAILURE)
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-source] %s: Failed to transition pipeline to PLAYING",
+				source_name ? source_name : "gstreamer-source");
+		data->obs_media_state = OBS_MEDIA_STATE_ERROR;
+		return !(retry_enabled && has_pipeline);
+	}
+
+	return true;
+}
+
+static void start(struct gstreamer_source_data *data, obs_data_t *settings)
+{
+	if (!data) return;
+
+	cancel_retry(data);
+
+	g_mutex_lock(&data->state_mutex);
+	bool ok = start_locked(data, settings, false);
+	g_mutex_unlock(&data->state_mutex);
+
+	if (!ok) schedule_retry(data);
 }
 
 /* --------------------------------------------------------------------------
@@ -744,6 +951,10 @@ void *gstreamer_source_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct gstreamer_source_data *data = bzalloc(sizeof(struct gstreamer_source_data));
 	data->gstreamer_source = source;
+	data->retry_timeout_ms = DEFAULT_RETRY_TIMEOUT_MS;
+	g_mutex_init(&data->state_mutex);
+	g_mutex_init(&data->retry_mutex);
+	g_cond_init(&data->retry_cond);
 
 	const char *source_name = obs_source_get_name(source);
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: Source created", source_name ? source_name : "gstreamer-source");
@@ -765,6 +976,9 @@ void gstreamer_source_destroy(void *user_data)
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: Source destroyed", source_name ? source_name : "gstreamer-source");
 
 	stop(data);
+	g_cond_clear(&data->retry_cond);
+	g_mutex_clear(&data->retry_mutex);
+	g_mutex_clear(&data->state_mutex);
 	bfree(data);
 }
 
@@ -902,6 +1116,8 @@ void gstreamer_source_get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "latency", 0);
 	obs_data_set_default_bool(settings, "stop_on_hide", true);
 	obs_data_set_default_bool(settings, "clear_on_end", false);
+	obs_data_set_default_bool(settings, "retry", false);
+	obs_data_set_default_string(settings, "retry_timeout", "2000");
 }
 
 void gstreamer_source_video_get_defaults(obs_data_t *settings)
@@ -915,6 +1131,8 @@ void gstreamer_source_video_get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "latency", 0);
 	obs_data_set_default_bool(settings, "stop_on_hide", true);
 	obs_data_set_default_bool(settings, "clear_on_end", false);
+	obs_data_set_default_bool(settings, "retry", false);
+	obs_data_set_default_string(settings, "retry_timeout", "2000");
 }
 
 static bool on_apply_clicked(obs_properties_t *props, obs_property_t *property, void *data)
@@ -940,6 +1158,17 @@ static bool override_internal_modified(obs_properties_t *props, obs_property_t *
 
 	if (internal_prop) obs_property_set_enabled(internal_prop, override);
 	if (reset_prop) obs_property_set_enabled(reset_prop, override);
+
+	return true;
+}
+
+static bool retry_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	bool retry = obs_data_get_bool(settings, "retry");
+	obs_property_t *timeout_prop = obs_properties_get(props, "retry_timeout");
+
+	if (timeout_prop) obs_property_set_enabled(timeout_prop, retry);
 
 	return true;
 }
@@ -980,10 +1209,12 @@ obs_properties_t *gstreamer_source_get_properties(void *data)
 
 	struct gstreamer_source_data *src_data = (struct gstreamer_source_data *)data;
 	bool override_enabled = false;
+	bool retry_enabled = false;
 	if (src_data && src_data->gstreamer_source)
 	{
 		obs_data_t *settings = obs_source_get_settings(src_data->gstreamer_source);
 		override_enabled = obs_data_get_bool(settings, "override_internal_pipeline");
+		retry_enabled = obs_data_get_bool(settings, "retry");
 		obs_data_release(settings);
 	}
 	obs_property_set_enabled(internal_prop, override_enabled);
@@ -997,6 +1228,14 @@ obs_properties_t *gstreamer_source_get_properties(void *data)
 	obs_properties_add_bool(props, "stop_on_hide", "Stop pipeline when hidden");
 	obs_properties_add_bool(props, "clear_on_end", "Clear image data on EOS or error");
 	obs_properties_add_bool(props, "no_buffer", "Disable buffering in OBS");
+
+	obs_property_t *retry_prop = obs_properties_add_bool(props, "retry", "Retry on error or EOS");
+	obs_property_set_long_description(retry_prop, "Automatically restart the pipeline after an error or end of stream.");
+	obs_property_set_modified_callback(retry_prop, retry_modified);
+
+	obs_property_t *retry_timeout_prop = obs_properties_add_text(props, "retry_timeout", "Retry timeout (ms)", OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(retry_timeout_prop, "Delay in milliseconds before retrying the pipeline (100-600000, default 2000).");
+	obs_property_set_enabled(retry_timeout_prop, retry_enabled);
 
 	obs_property_t *lat_prop = obs_properties_add_int(props, "latency", "Fixed latency (ms)", 0, 10000, 10);
 	obs_property_set_long_description(lat_prop, "Sets a fixed pipeline latency in ms (0 = auto-detect).");
@@ -1025,10 +1264,12 @@ obs_properties_t *gstreamer_source_video_get_properties(void *data)
 
 	struct gstreamer_source_data *src_data = (struct gstreamer_source_data *)data;
 	bool override_enabled = false;
+	bool retry_enabled = false;
 	if (src_data && src_data->gstreamer_source)
 	{
 		obs_data_t *settings = obs_source_get_settings(src_data->gstreamer_source);
 		override_enabled = obs_data_get_bool(settings, "override_internal_pipeline");
+		retry_enabled = obs_data_get_bool(settings, "retry");
 		obs_data_release(settings);
 	}
 	obs_property_set_enabled(internal_prop, override_enabled);
@@ -1040,6 +1281,14 @@ obs_properties_t *gstreamer_source_video_get_properties(void *data)
 	obs_properties_add_bool(props, "stop_on_hide", "Stop pipeline when hidden");
 	obs_properties_add_bool(props, "clear_on_end", "Clear image data on EOS or error");
 	obs_properties_add_bool(props, "no_buffer", "Disable buffering in OBS");
+
+	obs_property_t *retry_prop = obs_properties_add_bool(props, "retry", "Retry on error or EOS");
+	obs_property_set_long_description(retry_prop, "Automatically restart the pipeline after an error or end of stream.");
+	obs_property_set_modified_callback(retry_prop, retry_modified);
+
+	obs_property_t *retry_timeout_prop = obs_properties_add_text(props, "retry_timeout", "Retry timeout (ms)", OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(retry_timeout_prop, "Delay in milliseconds before retrying the pipeline (100-600000, default 2000).");
+	obs_property_set_enabled(retry_timeout_prop, retry_enabled);
 
 	obs_property_t *lat_prop = obs_properties_add_int(props, "latency", "Fixed latency (ms)", 0, 10000, 10);
 	obs_property_set_long_description(lat_prop, "Sets a fixed pipeline latency in ms (0 = auto-detect).");
