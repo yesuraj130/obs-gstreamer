@@ -357,15 +357,27 @@ static GstElement *hub_rtsp_media_factory_create_element(GstRTSPMediaFactory *fa
 
 static GstElement *hub_rtsp_media_factory_create_pipeline(GstRTSPMediaFactory *factory, GstRTSPMedia *media)
 {
-	UNUSED_PARAMETER(media);
 	HubRTSPMediaFactory *self = HUB_RTSP_MEDIA_FACTORY(factory);
 	g_mutex_lock(&self->lock);
 	gst_master_pipeline_t *hub = self->hub ? gst_master_pipeline_ref(self->hub) : NULL;
 	g_mutex_unlock(&self->lock);
 
 	GstElement *pipe = hub ? gst_master_pipeline_ref_pipe(hub) : NULL;
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_factory_create_pipeline: hub=%p pipe=%p",
-		(void *)hub, (void *)pipe);
+	if (!pipe || !media) {
+		blog(LOG_WARNING, "[obs-gstreamer-rtspserver] hub_rtsp_media_factory_create_pipeline: missing pipe or media (hub=%p pipe=%p media=%p)",
+			(void *)hub, (void *)pipe, (void *)media);
+		if (pipe) gst_object_unref(pipe);
+		if (hub) gst_master_pipeline_unref(hub);
+		return NULL;
+	}
+
+	/* Match GstRTSPMediaFactory's default_create_pipeline(): bind hub->pipe to media.
+	 * gst_rtsp_media_take_pipeline() takes its own ref via gst_object_ref_sink(). */
+	gst_rtsp_media_take_pipeline(media, GST_PIPELINE_CAST(pipe));
+	gst_object_unref(pipe);
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_factory_create_pipeline: hub=%p pipe=%p (bound to media=%p)",
+		(void *)hub, (void *)pipe, (void *)media);
 	if (hub)
 		gst_master_pipeline_unref(hub);
 	return pipe;
@@ -426,16 +438,38 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 	gst_rtsp_media_set_reusable(media, FALSE);
 	gst_rtsp_media_set_suspend_mode(media, GST_RTSP_SUSPEND_MODE_NONE);
 
-	/* gst_rtsp_media_take_pipeline already added branch_bin to hub->pipe; link it to hub_tee */
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_factory_construct: linking branch='%s' (branch_bin=%p)",
-		hub_media->branch_name, (void *)branch_bin);
-	gst_master_branch_t *linked = gst_master_pipeline_link_branch_with_error_cb(
-		hub, branch_bin, hub_media->branch_name, true,
-		hub_rtsp_media_error_cb, g_object_ref(hub_media), g_object_unref);
+	/* Check whether branch_bin is already parented to hub->pipe (gst_rtsp_media_take_pipeline
+	 * may defer gst_bin_add until prepare on some gst-rtsp-server builds). */
+	GstElement *hub_pipe = gst_master_pipeline_ref_pipe(hub);
+	GstObject *bin_parent = (hub_pipe && branch_bin) ? gst_object_get_parent(GST_OBJECT(branch_bin)) : NULL;
+	gboolean already_in_pipe = (hub_pipe && bin_parent == GST_OBJECT(hub_pipe));
+	if (bin_parent && !already_in_pipe) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] RTSP branch '%s' bin %p has unexpected parent %p (expected hub_pipe %p)",
+			hub_media->branch_name, (void *)branch_bin, (void *)bin_parent, (void *)hub_pipe);
+		gst_object_unref(bin_parent);
+		if (hub_pipe) gst_object_unref(hub_pipe);
+		if (branch_bin) gst_object_unref(branch_bin);
+		gst_master_pipeline_unref(hub);
+		g_object_unref(media);
+		return NULL;
+	}
+	if (bin_parent)
+		gst_object_unref(bin_parent);
+
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_factory_construct: %s branch='%s' (branch_bin=%p, hub_pipe=%p, already_in_pipe=%d)",
+		already_in_pipe ? "linking" : "attaching",
+		hub_media->branch_name, (void *)branch_bin, (void *)hub_pipe, already_in_pipe ? 1 : 0);
+
+	gst_master_branch_t *linked = already_in_pipe
+		? gst_master_pipeline_link_branch_with_error_cb(
+			hub, branch_bin, hub_media->branch_name, true,
+			hub_rtsp_media_error_cb, g_object_ref(hub_media), g_object_unref)
+		: gst_master_pipeline_attach_branch_with_error_cb(
+			hub, branch_bin, hub_media->branch_name, true,
+			hub_rtsp_media_error_cb, g_object_ref(hub_media), g_object_unref);
 	if (!linked) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to link RTSP branch '%s' to hub_tee",
 			hub_media->branch_name);
-		GstElement *hub_pipe = gst_master_pipeline_ref_pipe(hub);
 		if (hub_pipe && branch_bin) {
 			GstObject *parent = gst_object_get_parent(GST_OBJECT(branch_bin));
 			if (parent == GST_OBJECT(hub_pipe)) {
@@ -450,6 +484,7 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 		g_object_unref(media);
 		return NULL;
 	}
+	if (hub_pipe) gst_object_unref(hub_pipe);
 
 	g_mutex_lock(&hub_media->lock);
 	hub_media->master_branch = linked;
