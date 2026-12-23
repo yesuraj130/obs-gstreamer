@@ -33,12 +33,14 @@ struct gstreamer_source_data
 {
 	obs_source_t *gstreamer_source;
 	GstElement *pipe;
-	enum obs_media_state obs_media_state;
+	gint obs_media_state;
+	gint stopping;
 	bool use_timestamps_video; //cached settings flags (since accessed in hot path)
 	bool use_timestamps_audio;
 	bool clear_on_end;
 
 	GMutex state_mutex;
+	GMutex pipe_mutex;
 	GMutex retry_mutex;
 	GCond retry_cond;
 	GThread *retry_thread;
@@ -48,6 +50,7 @@ struct gstreamer_source_data
 	bool retry_cancel;
 	guint retry_timeout_ms;
 	uint64_t retry_gen;
+	char *last_settings_sig;
 	
 	GstCaps *last_video_caps; // Cached Video Format State (Calculated ONLY on caps change)
 	GstVideoInfo v_info;
@@ -58,6 +61,53 @@ struct gstreamer_source_data
 	uint32_t audio_bpf;
 	struct obs_source_audio cached_audio; // Pre-filled audio packet template
 };
+
+static inline GstElement *ref_pipeline(struct gstreamer_source_data *data)
+{
+	if (!data) return NULL;
+	g_mutex_lock(&data->pipe_mutex);
+	GstElement *pipe = (data->pipe && !g_atomic_int_get(&data->stopping)) ? gst_object_ref(data->pipe) : NULL;
+	g_mutex_unlock(&data->pipe_mutex);
+	return pipe;
+}
+
+static inline bool has_pipeline(struct gstreamer_source_data *data)
+{
+	if (!data) return false;
+	g_mutex_lock(&data->pipe_mutex);
+	bool present = (data->pipe != NULL);
+	g_mutex_unlock(&data->pipe_mutex);
+	return present;
+}
+
+static char *build_settings_signature(obs_data_t *settings)
+{
+	if (!settings) return NULL;
+	const char *pipeline = obs_data_get_string(settings, "pipeline");
+	bool override_internal = obs_data_get_bool(settings, "override_internal_pipeline");
+	const char *internal = obs_data_get_string(settings, "internal_pipeline");
+	bool ts_v = obs_data_get_bool(settings, "use_timestamps_video");
+	bool ts_a = obs_data_get_bool(settings, "use_timestamps_audio");
+	bool sync_v = obs_data_get_bool(settings, "sync_appsink_video");
+	bool sync_a = obs_data_get_bool(settings, "sync_appsink_audio");
+	bool clear_end = obs_data_get_bool(settings, "clear_on_end");
+	bool retry = obs_data_get_bool(settings, "retry");
+	const char *retry_to = obs_data_get_string(settings, "retry_timeout");
+	long long latency = obs_data_get_int(settings, "latency");
+
+	return g_strdup_printf("%s\x1f%d\x1f%s\x1f%d%d%d%d%d%d\x1f%s\x1f%lld",
+		pipeline ? pipeline : "",
+		override_internal ? 1 : 0,
+		internal ? internal : "",
+		ts_v ? 1 : 0,
+		ts_a ? 1 : 0,
+		sync_v ? 1 : 0,
+		sync_a ? 1 : 0,
+		clear_end ? 1 : 0,
+		retry ? 1 : 0,
+		retry_to ? retry_to : "",
+		latency);
+}
 
 #define DEFAULT_RETRY_TIMEOUT_MS 2000
 #define MIN_RETRY_TIMEOUT_MS 100
@@ -160,12 +210,15 @@ static void schedule_retry(struct gstreamer_source_data *data)
 		timeout_ms = data->retry_timeout_ms ? data->retry_timeout_ms : DEFAULT_RETRY_TIMEOUT_MS;
 		if (!data->retry_thread)
 		{
-			data->retry_thread = g_thread_new("gst-src-retry", retry_thread_func, data);
+			GError *thread_err = NULL;
+			data->retry_thread = g_thread_try_new("gst-src-retry", retry_thread_func, data, &thread_err);
 			if (!data->retry_thread)
 			{
 				data->retry_pending = false;
-				blog(LOG_ERROR, "[obs-gstreamer-source] %s: Failed to create retry thread",
-						get_gstreamer_source_name(data->gstreamer_source));
+				blog(LOG_ERROR, "[obs-gstreamer-source] %s: Failed to create retry thread: %s",
+						get_gstreamer_source_name(data->gstreamer_source),
+						(thread_err && thread_err->message) ? thread_err->message : "unknown");
+				if (thread_err) g_error_free(thread_err);
 			}
 			else
 			{
@@ -215,7 +268,7 @@ static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *message, gpoint
 {
 	UNUSED_PARAMETER(bus);
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data || !data->gstreamer_source) return GST_BUS_DROP;
+	if (!data || !data->gstreamer_source || g_atomic_int_get(&data->stopping)) return GST_BUS_DROP;
 
 	const char *src_name = GST_MESSAGE_SRC_NAME(message);
 	if (!src_name) src_name = "pipeline";
@@ -236,11 +289,13 @@ static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *message, gpoint
 			if (err) g_error_free(err);
 			if (debug) g_free(debug);
 
-			data->obs_media_state = OBS_MEDIA_STATE_ERROR;
+			g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_ERROR);
 
-			if (data->clear_on_end) obs_source_output_video(data->gstreamer_source, NULL);
+			if (data->clear_on_end && !g_atomic_int_get(&data->stopping))
+				obs_source_output_video(data->gstreamer_source, NULL);
 
-			schedule_retry(data);
+			if (!g_atomic_int_get(&data->stopping))
+				schedule_retry(data);
 
 			return GST_BUS_DROP;
 		}
@@ -264,12 +319,14 @@ static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *message, gpoint
 
 		case GST_MESSAGE_EOS:
 		{
-			data->obs_media_state = OBS_MEDIA_STATE_ENDED;
+			g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_ENDED);
 			blog(LOG_INFO, "[obs-gstreamer-source] %s [%s]: EOS (End of Stream) reached", get_gstreamer_source_name(data->gstreamer_source), src_name);
 
-			if (data->clear_on_end) obs_source_output_video(data->gstreamer_source, NULL);
+			if (data->clear_on_end && !g_atomic_int_get(&data->stopping))
+				obs_source_output_video(data->gstreamer_source, NULL);
 
-			schedule_retry(data);
+			if (!g_atomic_int_get(&data->stopping))
+				schedule_retry(data);
 
 			return GST_BUS_DROP;
 		}
@@ -279,27 +336,29 @@ static GstBusSyncReply bus_sync_handler(GstBus *bus, GstMessage *message, gpoint
 			gint percent = 0;
 			gst_message_parse_buffering(message, &percent);
 			enum obs_media_state new_state = (percent < 100) ? OBS_MEDIA_STATE_BUFFERING : OBS_MEDIA_STATE_PLAYING;
-			if (data->obs_media_state != new_state)
+			if (g_atomic_int_get(&data->obs_media_state) != (gint)new_state)
 			{
 				blog(LOG_INFO, "[obs-gstreamer-source] %s [%s]: Buffering state changed to %s (%d%%)", get_gstreamer_source_name(data->gstreamer_source), src_name, (percent < 100) ? "buffering" : "playing", percent);
-				data->obs_media_state = new_state;
+				g_atomic_int_set(&data->obs_media_state, (gint)new_state);
 			}
 			return GST_BUS_DROP;
 		}
 
 		case GST_MESSAGE_STATE_CHANGED:
 		{
-			if (data->pipe && GST_MESSAGE_SRC(message) == GST_OBJECT(data->pipe))
+			GstElement *pipe = ref_pipeline(data);
+			if (pipe && GST_MESSAGE_SRC(message) == GST_OBJECT(pipe))
 			{
 				GstState old_s, new_s;
 				gst_message_parse_state_changed(message, &old_s, &new_s, NULL);
 
 				blog(LOG_INFO, "[obs-gstreamer-source] %s [%s]: Pipeline state changed from %s to %s", get_gstreamer_source_name(data->gstreamer_source), src_name, gst_element_state_get_name(old_s), gst_element_state_get_name(new_s));
 
-				if (new_s == GST_STATE_PLAYING) data->obs_media_state = OBS_MEDIA_STATE_PLAYING;
-				else if (new_s == GST_STATE_PAUSED) data->obs_media_state = OBS_MEDIA_STATE_PAUSED;
-				else if (new_s == GST_STATE_READY || new_s == GST_STATE_NULL) data->obs_media_state = OBS_MEDIA_STATE_STOPPED;
+				if (new_s == GST_STATE_PLAYING) g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_PLAYING);
+				else if (new_s == GST_STATE_PAUSED) g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_PAUSED);
+				else if (new_s == GST_STATE_READY || new_s == GST_STATE_NULL) g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_STOPPED);
 			}
+			if (pipe) gst_object_unref(pipe);
 			return GST_BUS_DROP;
 		}
 
@@ -389,12 +448,18 @@ static bool update_video_format_cache(struct gstreamer_source_data *data, GstCap
 
 	video_format_get_parameters(cs, range, data->cached_frame.color_matrix, data->cached_frame.color_range_min, data->cached_frame.color_range_max);
 
+	if (!v_info.finfo)
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-source] Video caps missing format info");
+		data->cached_frame.format = VIDEO_FORMAT_NONE;
+		return false;
+	}
 	data->cached_frame.format = gst_to_obs_video_format(v_info.finfo->format);
 	data->cached_frame.full_range = range == VIDEO_RANGE_FULL ||
 		(range == VIDEO_RANGE_DEFAULT && !format_is_yuv(data->cached_frame.format));
 	if (data->cached_frame.format == VIDEO_FORMAT_NONE)
 	{
-		blog(LOG_ERROR, "[obs-gstreamer-source] Unknown video format: %s", v_info.finfo ? v_info.finfo->name : "unspecified");
+		blog(LOG_ERROR, "[obs-gstreamer-source] Unknown video format: %s", v_info.finfo->name ? v_info.finfo->name : "unspecified");
 	}
 
 	if (data->cached_frame.format != VIDEO_FORMAT_NONE)
@@ -454,6 +519,12 @@ static bool update_audio_format_cache(struct gstreamer_source_data *data, GstCap
 		default: data->cached_audio.speakers = SPEAKERS_UNKNOWN; break;
 	}
 
+	if (!a_info.finfo)
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-source] Audio caps missing format info");
+		data->cached_audio.format = AUDIO_FORMAT_UNKNOWN;
+		return false;
+	}
 	switch (a_info.finfo->format)
 	{
 		case GST_AUDIO_FORMAT_U8: data->cached_audio.format = AUDIO_FORMAT_U8BIT; break;
@@ -481,10 +552,15 @@ static bool update_audio_format_cache(struct gstreamer_source_data *data, GstCap
 static GstFlowReturn video_new_sample(GstAppSink *appsink, gpointer user_data)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data || !data->gstreamer_source) return GST_FLOW_OK;
+	if (!data || !data->gstreamer_source || g_atomic_int_get(&data->stopping)) return GST_FLOW_OK;
 
 	GstSample *sample = gst_app_sink_pull_sample(appsink);
 	if (!sample) return GST_FLOW_OK;
+	if (g_atomic_int_get(&data->stopping))
+	{
+		gst_sample_unref(sample);
+		return GST_FLOW_OK;
+	}
 
 	GstBuffer *buffer = gst_sample_get_buffer(sample);
 	GstCaps *caps = gst_sample_get_caps(sample);
@@ -526,11 +602,34 @@ static GstFlowReturn video_new_sample(GstAppSink *appsink, gpointer user_data)
 	if (data->use_timestamps_video && GST_CLOCK_TIME_IS_VALID(GST_BUFFER_PTS(buffer))) frame.timestamp = GST_BUFFER_PTS(buffer);
 	else frame.timestamp = os_gettime_ns();
 
-	frame.data[0] = info.data + data->video_offset[0];
-	frame.data[1] = info.data + data->video_offset[1];
-	frame.data[2] = info.data + data->video_offset[2];
+	// Validate buffer bounds for active planes before exposing pointers to OBS
+	guint n_planes = GST_VIDEO_INFO_N_PLANES(&data->v_info);
+	if (n_planes == 0 || n_planes > 3 || data->cached_frame.format == VIDEO_FORMAT_NONE)
+	{
+		gst_buffer_unmap(buffer, &info);
+		gst_sample_unref(sample);
+		return GST_FLOW_OK;
+	}
+	for (guint p = 0; p < n_planes; p++)
+	{
+		size_t off = data->video_offset[p];
+		gint raw_stride = GST_VIDEO_INFO_PLANE_STRIDE(&data->v_info, p);
+		size_t plane_stride = raw_stride > 0 ? (size_t)raw_stride : 0;
+		size_t plane_h = (p == 0)
+			? (size_t)GST_VIDEO_INFO_HEIGHT(&data->v_info)
+			: (size_t)GST_VIDEO_INFO_COMP_HEIGHT(&data->v_info, p);
+		if (off > info.size || (plane_stride > 0 && plane_h > 0 &&
+		    (plane_h - 1) > (info.size - off) / plane_stride))
+		{
+			gst_buffer_unmap(buffer, &info);
+			gst_sample_unref(sample);
+			return GST_FLOW_OK;
+		}
+		frame.data[p] = info.data + off;
+	}
 
-	obs_source_output_video(data->gstreamer_source, &frame);
+	if (!g_atomic_int_get(&data->stopping))
+		obs_source_output_video(data->gstreamer_source, &frame);
 
 	gst_buffer_unmap(buffer, &info);
 	gst_sample_unref(sample);
@@ -544,10 +643,15 @@ static GstFlowReturn video_new_sample(GstAppSink *appsink, gpointer user_data)
 static GstFlowReturn audio_new_sample(GstAppSink *appsink, gpointer user_data)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data || !data->gstreamer_source) return GST_FLOW_OK;
+	if (!data || !data->gstreamer_source || g_atomic_int_get(&data->stopping)) return GST_FLOW_OK;
 
 	GstSample *sample = gst_app_sink_pull_sample(appsink);
 	if (!sample) return GST_FLOW_OK;
+	if (g_atomic_int_get(&data->stopping))
+	{
+		gst_sample_unref(sample);
+		return GST_FLOW_OK;
+	}
 
 	GstBuffer *buffer = gst_sample_get_buffer(sample);
 	GstCaps *caps = gst_sample_get_caps(sample);
@@ -599,7 +703,8 @@ static GstFlowReturn audio_new_sample(GstAppSink *appsink, gpointer user_data)
 	if (data->use_timestamps_audio && GST_CLOCK_TIME_IS_VALID(GST_BUFFER_PTS(buffer))) audio.timestamp = GST_BUFFER_PTS(buffer);
 	else audio.timestamp = os_gettime_ns();
 
-	obs_source_output_audio(data->gstreamer_source, &audio);
+	if (!g_atomic_int_get(&data->stopping))
+		obs_source_output_audio(data->gstreamer_source, &audio);
 
 	gst_buffer_unmap(buffer, &info);
 	gst_sample_unref(sample);
@@ -723,7 +828,7 @@ static void create_pipeline(struct gstreamer_source_data *data, obs_data_t *sett
 	if (!raw_user_pipeline || !*raw_user_pipeline)
 	{
 		blog(LOG_WARNING, "[obs-gstreamer-source] No pipeline specified");
-		data->obs_media_state = OBS_MEDIA_STATE_NONE;
+		g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_NONE);
 		return;
 	}
 
@@ -754,19 +859,25 @@ static void create_pipeline(struct gstreamer_source_data *data, obs_data_t *sett
 	
 	blog(LOG_INFO, "[obs-gstreamer-source] Launching pipeline (override_internal=%d): %s", override_internal, pipeline_str);
 
-	data->pipe = gstreamer_parse_launch_checked(pipeline_str, &err);
+	GstElement *pipe = gstreamer_parse_launch_checked(pipeline_str, &err);
 	g_free(pipeline_str);
 
-	if (err != NULL)
+	if (err != NULL || !pipe)
 	{
 		const char *source_name = obs_source_get_name(data->gstreamer_source);
-		blog(LOG_ERROR, "[obs-gstreamer-source] %s: Cannot start pipeline: %s", source_name ? source_name : "gstreamer-source", err->message);
-		g_error_free(err);
+		blog(LOG_ERROR, "[obs-gstreamer-source] %s: Cannot start pipeline: %s", source_name ? source_name : "gstreamer-source", err ? err->message : "unknown");
+		if (err) g_error_free(err);
+		if (pipe) gst_object_unref(pipe);
 
-		data->obs_media_state = OBS_MEDIA_STATE_ERROR;
+		g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_ERROR);
 		obs_source_output_video(data->gstreamer_source, NULL);
 		return;
 	}
+
+	g_mutex_lock(&data->pipe_mutex);
+	data->pipe = pipe;
+	g_atomic_int_set(&data->stopping, 0);
+	g_mutex_unlock(&data->pipe_mutex);
 
 	const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
 
@@ -829,27 +940,51 @@ static void create_pipeline(struct gstreamer_source_data *data, obs_data_t *sett
 
 static void stop_locked(struct gstreamer_source_data *data)
 {
-	if (!data || !data->pipe) return;
+	if (!data) return;
+
+	g_atomic_int_set(&data->stopping, 1);
+
+	g_mutex_lock(&data->pipe_mutex);
+	GstElement *pipe = data->pipe;
+	data->pipe = NULL;
+	g_mutex_unlock(&data->pipe_mutex);
+
+	if (!pipe) return;
 
 	const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: Stopping pipeline", source_name ? source_name : "gstreamer-source");
 
-	data->obs_media_state = OBS_MEDIA_STATE_STOPPED;
+	g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_STOPPED);
 
-	// Detach bus sync handler before transitioning state to prevent dangling callbacks
-	GstBus *bus = gst_element_get_bus(data->pipe);
+	// Detach bus sync handler and appsink callbacks before transitioning state
+	GstBus *bus = gst_element_get_bus(pipe);
 	if (bus)
 	{
 		gst_bus_set_sync_handler(bus, NULL, NULL, NULL);
 		gst_object_unref(bus);
 	}
 
-	// Stopping the bin automatically stops all child elements (appsinks, decoders, sources)
-	gst_element_set_state(data->pipe, GST_STATE_NULL);
-	gst_object_unref(data->pipe);
-	data->pipe = NULL;
+	GstAppSinkCallbacks empty_cbs = { NULL, NULL, NULL };
+	GstElement *v_sink = gst_bin_get_by_name(GST_BIN(pipe), "video_appsink");
+	if (v_sink)
+	{
+		if (GST_IS_APP_SINK(v_sink))
+			gst_app_sink_set_callbacks(GST_APP_SINK(v_sink), &empty_cbs, NULL, NULL);
+		gst_object_unref(v_sink);
+	}
+	GstElement *a_sink = gst_bin_get_by_name(GST_BIN(pipe), "audio_appsink");
+	if (a_sink)
+	{
+		if (GST_IS_APP_SINK(a_sink))
+			gst_app_sink_set_callbacks(GST_APP_SINK(a_sink), &empty_cbs, NULL, NULL);
+		gst_object_unref(a_sink);
+	}
 
-	// Free cached caps
+	// Stopping the bin automatically stops all child elements (appsinks, decoders, sources)
+	gst_element_set_state(pipe, GST_STATE_NULL);
+	gst_object_unref(pipe);
+
+	// Free cached caps after all streaming threads have exited
 	if (data->last_video_caps)
 	{
 		gst_caps_unref(data->last_video_caps);
@@ -860,6 +995,9 @@ static void stop_locked(struct gstreamer_source_data *data)
 		gst_caps_unref(data->last_audio_caps);
 		data->last_audio_caps = NULL;
 	}
+	data->cached_frame = (struct obs_source_frame){ 0 };
+	data->cached_audio = (struct obs_source_audio){ 0 };
+	data->audio_bpf = 0;
 
 	obs_source_output_video(data->gstreamer_source, NULL);
 }
@@ -888,12 +1026,15 @@ static bool start_locked(struct gstreamer_source_data *data, obs_data_t *setting
 	data->use_timestamps_video = obs_data_get_bool(settings, "use_timestamps_video");
 	data->use_timestamps_audio = obs_data_get_bool(settings, "use_timestamps_audio");
 	data->clear_on_end = obs_data_get_bool(settings, "clear_on_end");
-	data->obs_media_state = OBS_MEDIA_STATE_OPENING;
+	g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_OPENING);
 
 	const char *raw_user_pipeline = obs_data_get_string(settings, "pipeline");
 	bool has_pipeline = (raw_user_pipeline && *raw_user_pipeline);
 	bool retry_enabled = obs_data_get_bool(settings, "retry");
 	guint retry_timeout_ms = parse_retry_timeout_ms(obs_data_get_string(settings, "retry_timeout"));
+
+	g_free(data->last_settings_sig);
+	data->last_settings_sig = build_settings_signature(settings);
 
 	g_mutex_lock(&data->retry_mutex);
 	data->retry_enabled = retry_enabled;
@@ -904,15 +1045,20 @@ static bool start_locked(struct gstreamer_source_data *data, obs_data_t *setting
 	g_mutex_unlock(&data->retry_mutex);
 
 	create_pipeline(data, settings);
-	if (!data->pipe)
+	if (!has_pipeline(data))
 		return !(retry_enabled && has_pipeline);
 
-	GstStateChangeReturn ret = gst_element_set_state(data->pipe, GST_STATE_PLAYING);
+	GstElement *pipe = ref_pipeline(data);
+	if (!pipe)
+		return !(retry_enabled && has_pipeline);
+
+	GstStateChangeReturn ret = gst_element_set_state(pipe, GST_STATE_PLAYING);
+	gst_object_unref(pipe);
 	if (ret == GST_STATE_CHANGE_FAILURE)
 	{
 		blog(LOG_ERROR, "[obs-gstreamer-source] %s: Failed to transition pipeline to PLAYING",
 				source_name ? source_name : "gstreamer-source");
-		data->obs_media_state = OBS_MEDIA_STATE_ERROR;
+		g_atomic_int_set(&data->obs_media_state, OBS_MEDIA_STATE_ERROR);
 		return !(retry_enabled && has_pipeline);
 	}
 
@@ -953,6 +1099,7 @@ void *gstreamer_source_create(obs_data_t *settings, obs_source_t *source)
 	data->gstreamer_source = source;
 	data->retry_timeout_ms = DEFAULT_RETRY_TIMEOUT_MS;
 	g_mutex_init(&data->state_mutex);
+	g_mutex_init(&data->pipe_mutex);
 	g_mutex_init(&data->retry_mutex);
 	g_cond_init(&data->retry_cond);
 
@@ -976,8 +1123,11 @@ void gstreamer_source_destroy(void *user_data)
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: Source destroyed", source_name ? source_name : "gstreamer-source");
 
 	stop(data);
+	g_free(data->last_settings_sig);
+	data->last_settings_sig = NULL;
 	g_cond_clear(&data->retry_cond);
 	g_mutex_clear(&data->retry_mutex);
+	g_mutex_clear(&data->pipe_mutex);
 	g_mutex_clear(&data->state_mutex);
 	bfree(data);
 }
@@ -996,6 +1146,24 @@ void gstreamer_source_update(void *user_data, obs_data_t *settings)
 		return;
 	}
 
+	char *sig = build_settings_signature(settings);
+	bool unchanged = false;
+	g_mutex_lock(&data->state_mutex);
+	enum obs_media_state cur_state = (enum obs_media_state)g_atomic_int_get(&data->obs_media_state);
+	if (has_pipeline(data) && sig && data->last_settings_sig &&
+	    strcmp(sig, data->last_settings_sig) == 0 &&
+	    cur_state != OBS_MEDIA_STATE_ERROR &&
+	    cur_state != OBS_MEDIA_STATE_ENDED &&
+	    cur_state != OBS_MEDIA_STATE_STOPPED)
+	{
+		unchanged = true;
+	}
+	g_mutex_unlock(&data->state_mutex);
+	g_free(sig);
+
+	if (unchanged)
+		return;
+
 	start(data, settings);
 }
 
@@ -1004,7 +1172,7 @@ void gstreamer_source_show(void *user_data)
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
 	if (!data) return;
 
-	if (data->pipe == NULL)
+	if (!has_pipeline(data))
 	{
 		const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
 		blog(LOG_INFO, "[obs-gstreamer-source] %s: Source shown, starting pipeline", source_name ? source_name : "gstreamer-source");
@@ -1032,56 +1200,66 @@ void gstreamer_source_hide(void *user_data)
 enum obs_media_state gstreamer_source_get_state(void *user_data)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	return data ? data->obs_media_state : OBS_MEDIA_STATE_NONE;
+	return data ? (enum obs_media_state)g_atomic_int_get(&data->obs_media_state) : OBS_MEDIA_STATE_NONE;
 }
 
 int64_t gstreamer_source_get_time(void *user_data)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data || !data->pipe) return 0;
+	GstElement *pipe = ref_pipeline(data);
+	if (!pipe) return 0;
 
 	gint64 position = 0;
-	if (gst_element_query_position(data->pipe, GST_FORMAT_TIME, &position))
+	int64_t ret = 0;
+	if (gst_element_query_position(pipe, GST_FORMAT_TIME, &position))
 	{
-		if (GST_CLOCK_TIME_IS_VALID(position)) return GST_TIME_AS_MSECONDS(position);
+		if (GST_CLOCK_TIME_IS_VALID(position)) ret = GST_TIME_AS_MSECONDS(position);
 	}
-	return 0;
+	gst_object_unref(pipe);
+	return ret;
 }
 
 int64_t gstreamer_source_get_duration(void *user_data)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data || !data->pipe) return 0;
+	GstElement *pipe = ref_pipeline(data);
+	if (!pipe) return 0;
 
 	gint64 duration = 0;
-	if (gst_element_query_duration(data->pipe, GST_FORMAT_TIME, &duration))
+	int64_t ret = 0;
+	if (gst_element_query_duration(pipe, GST_FORMAT_TIME, &duration))
 	{
-		if (GST_CLOCK_TIME_IS_VALID(duration)) return GST_TIME_AS_MSECONDS(duration);
+		if (GST_CLOCK_TIME_IS_VALID(duration)) ret = GST_TIME_AS_MSECONDS(duration);
 	}
-	return 0;
+	gst_object_unref(pipe);
+	return ret;
 }
 
 void gstreamer_source_set_time(void *user_data, int64_t ms)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data || !data->pipe) return;
+	GstElement *pipe = ref_pipeline(data);
+	if (!pipe) return;
 
 	const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: Seeking to %lld ms", source_name ? source_name : "gstreamer-source", (long long)ms);
 
 	// Execute seek directly on pipeline from OBS thread (thread-safe in GStreamer)
-	gst_element_seek_simple(data->pipe, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, ms * GST_MSECOND);
+	gst_element_seek_simple(pipe, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, ms * GST_MSECOND);
+	gst_object_unref(pipe);
 }
 
 void gstreamer_source_play_pause(void *user_data, bool pause)
 {
 	struct gstreamer_source_data *data = (struct gstreamer_source_data *)user_data;
-	if (!data || !data->pipe) return;
+	GstElement *pipe = ref_pipeline(data);
+	if (!pipe) return;
 
 	const char *source_name = data->gstreamer_source ? obs_source_get_name(data->gstreamer_source) : "gstreamer-source";
 	blog(LOG_INFO, "[obs-gstreamer-source] %s: %s pipeline", source_name ? source_name : "gstreamer-source", pause ? "Pausing" : "Resuming");
 
-	gst_element_set_state(data->pipe, pause ? GST_STATE_PAUSED : GST_STATE_PLAYING);
+	gst_element_set_state(pipe, pause ? GST_STATE_PAUSED : GST_STATE_PLAYING);
+	gst_object_unref(pipe);
 }
 
 void gstreamer_source_restart(void *user_data)

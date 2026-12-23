@@ -1001,14 +1001,22 @@ static SoupServerMessage *remove_session_locked(struct gstreamer_webrtc *webrtc,
 	webrtc->pending_teardowns++;
 	g_mutex_unlock(&webrtc->teardown_mutex);
 
-	GThread *t = g_thread_new("webrtc-teardown", cleanup_elements_thread, c);
+	GError *thread_err = NULL;
+	GThread *t = g_thread_try_new("webrtc-teardown", cleanup_elements_thread, c, &thread_err);
 	if (t) {
 		g_thread_unref(t);
 	} else if (out_cleanup) {
+		if (thread_err) {
+			g_warning("[obs-gstreamer-webrtc] Failed to spawn teardown thread (%s); deferring cleanup",
+				thread_err->message ? thread_err->message : "unknown");
+			g_error_free(thread_err);
+		}
 		*out_cleanup = c; /* caller runs cleanup_elements_thread(c) after unlocking sessions_lock */
 	} else {
 		/* Avoid running blocking cleanup while holding sessions_lock */
-		g_warning("[obs-gstreamer-webrtc] Failed to spawn teardown thread and no deferred slot supplied");
+		g_warning("[obs-gstreamer-webrtc] Failed to spawn teardown thread (%s) and no deferred slot supplied",
+			(thread_err && thread_err->message) ? thread_err->message : "unknown");
+		if (thread_err) g_error_free(thread_err);
 		g_mutex_lock(&webrtc->teardown_mutex);
 		if (webrtc->pending_teardowns > 0)
 			webrtc->pending_teardowns--;
@@ -2408,9 +2416,12 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 		gstreamer_webrtc_ref(webrtc), gstreamer_webrtc_unref);
 	g_main_context_pop_thread_default(webrtc->loop_context);
 
-	webrtc->loop_thread = g_thread_new("obs_gst_webrtc_loop", webrtc_loop_thread_func, webrtc);
+	GError *thread_err = NULL;
+	webrtc->loop_thread = g_thread_try_new("obs_gst_webrtc_loop", webrtc_loop_thread_func, webrtc, &thread_err);
 	if (!webrtc->loop_thread) {
-		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to spawn WebRTC event loop thread for '%s'", webrtc->name);
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to spawn WebRTC event loop thread for '%s': %s",
+			webrtc->name, (thread_err && thread_err->message) ? thread_err->message : "unknown");
+		if (thread_err) g_error_free(thread_err);
 		gstreamer_webrtc_destroy(webrtc);
 		return NULL;
 	}
@@ -2553,10 +2564,13 @@ struct gstreamer_webrtc *gstreamer_webrtc_create(obs_output_t *output, obs_data_
 		gstreamer_webrtc_ref(webrtc), gstreamer_webrtc_unref);
 	g_main_context_pop_thread_default(webrtc->loop_context);
 
-	webrtc->loop_thread = g_thread_new("obs_gst_webrtc_loop", webrtc_loop_thread_func, webrtc);
+	GError *thread_err = NULL;
+	webrtc->loop_thread = g_thread_try_new("obs_gst_webrtc_loop", webrtc_loop_thread_func, webrtc, &thread_err);
 	if (!webrtc->loop_thread) {
 		if (error)
-			*error = g_strdup("failed to start WebRTC event loop thread");
+			*error = g_strdup_printf("failed to start WebRTC event loop thread: %s",
+				(thread_err && thread_err->message) ? thread_err->message : "unknown");
+		if (thread_err) g_error_free(thread_err);
 		gstreamer_webrtc_destroy(webrtc);
 		return NULL;
 	}

@@ -741,9 +741,12 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	if (!g_rtsp_context) {
 		GMainContext *new_ctx = g_main_context_new();
 		GMainLoop *new_loop = new_ctx ? g_main_loop_new(new_ctx, FALSE) : NULL;
-		GThread *new_thread = new_loop ? g_thread_new("gst_hub_rtsp_loop", (GThreadFunc)g_main_loop_run, new_loop) : NULL;
+		GError *thread_err = NULL;
+		GThread *new_thread = new_loop ? g_thread_try_new("gst_hub_rtsp_loop", (GThreadFunc)g_main_loop_run, new_loop, &thread_err) : NULL;
 		if (!new_thread) {
-			blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to start RTSP main loop thread");
+			blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to start RTSP main loop thread: %s",
+				(thread_err && thread_err->message) ? thread_err->message : "unknown");
+			if (thread_err) g_error_free(thread_err);
 			if (new_loop) g_main_loop_unref(new_loop);
 			if (new_ctx) g_main_context_unref(new_ctx);
 			g_mutex_unlock(&g_rtsp_ctx_mutex);

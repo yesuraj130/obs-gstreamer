@@ -678,7 +678,8 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 				if (!g_atomic_int_get(&hub->destroying))
 				{
 					hub->pending_error_tasks++;
-					GThread *t = g_thread_new("hub-branch-err", branch_error_detach_thread, task);
+					GError *thread_err = NULL;
+					GThread *t = g_thread_try_new("hub-branch-err", branch_error_detach_thread, task, &thread_err);
 					if (t)
 					{
 						g_thread_unref(t);
@@ -688,6 +689,9 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 					{
 						hub->pending_error_tasks--;
 						g_mutex_unlock(&hub->error_task_mutex);
+						blog(LOG_ERROR, "[obs-gstreamer-master] Failed to create branch error detach thread: %s",
+							(thread_err && thread_err->message) ? thread_err->message : "unknown");
+						if (thread_err) g_error_free(thread_err);
 						gst_master_branch_unref(owner);
 						g_free(task->error_msg);
 						g_free(task);

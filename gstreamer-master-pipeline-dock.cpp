@@ -77,6 +77,7 @@ bool obs_frontend_add_dock_by_id(const char *id, const char *title, void *dock) 
 #include <string>
 #include <memory>
 #include <algorithm>
+#include <cctype>
 
 #define DEFAULT_MASTER_PIPELINE \
 	"appsrc name=hub_appsrc is-live=true format=GST_FORMAT_TIME do-timestamp=false leaky-type=downstream max-buffers=1 " \
@@ -218,7 +219,7 @@ static std::vector<std::shared_ptr<GstMasterHub>> g_master_hubs;
 class GstMasterDockWidget;
 static GstMasterDockWidget *g_dock_widget = nullptr;
 static void stop_destination(GstMasterHub *hub, GstDestination *dest);
-static void schedule_rtsp_source_refresh();
+static void schedule_rtsp_source_refresh(const std::string &port, const std::string &mount);
 static void refresh_dock_table();
 
 /* --------------------------------------------------------------------------
@@ -644,7 +645,7 @@ static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 		dest->is_active = true;
 		export_dock_status_json();
 
-		schedule_rtsp_source_refresh();
+		schedule_rtsp_source_refresh(dest->rtsp_port, dest->rtsp_mount);
 
 		return true;
 	} else if (dest->type == DEST_TYPE_WEBRTC) {
@@ -1984,29 +1985,107 @@ private:
 	QListWidget *m_hubList;
 };
 
-static void schedule_rtsp_source_refresh()
+static bool pipeline_targets_local_rtsp(const char *pipeline, const std::string &port, const std::string &mount)
+{
+	if (!pipeline || !pipeline[0])
+		return false;
+
+	std::string normPort = port.empty() ? "8554" : port;
+	std::string normMount = mount.empty() ? "/live" : mount;
+	if (!normMount.empty() && normMount[0] != '/')
+		normMount.insert(normMount.begin(), '/');
+
+	std::string lowerPipe(pipeline);
+	std::transform(lowerPipe.begin(), lowerPipe.end(), lowerPipe.begin(),
+		[](unsigned char c) { return (char)std::tolower(c); });
+
+	const char *const hosts[] = { "127.0.0.1", "localhost", "[::1]", "0.0.0.0" };
+	for (const char *host : hosts) {
+		std::string prefix = std::string("rtsp://") + host + ":" + normPort;
+		size_t pos = 0;
+		while ((pos = lowerPipe.find(prefix, pos)) != std::string::npos) {
+			size_t after = pos + prefix.size();
+			if (after >= lowerPipe.size())
+				return true;
+			char next = lowerPipe[after];
+			if (next == '/') {
+				std::string lowerMount = normMount;
+				std::transform(lowerMount.begin(), lowerMount.end(), lowerMount.begin(),
+					[](unsigned char c) { return (char)std::tolower(c); });
+				if (lowerPipe.compare(after, lowerMount.size(), lowerMount) == 0) {
+					size_t mAfter = after + lowerMount.size();
+					if (mAfter >= lowerPipe.size() || lowerPipe[mAfter] == '?' ||
+					    lowerPipe[mAfter] == '"' || lowerPipe[mAfter] == '\'' ||
+					    std::isspace((unsigned char)lowerPipe[mAfter]) ||
+					    lowerPipe[mAfter] == '/') {
+						return true;
+					}
+				}
+			} else if (next == '?' || next == '"' || next == '\'' ||
+			           std::isspace((unsigned char)next)) {
+				return true;
+			}
+			pos = after;
+		}
+	}
+	return false;
+}
+
+static void schedule_rtsp_source_refresh(const std::string &port, const std::string &mount)
 {
 	if (!g_dock_widget)
 		return;
 	QPointer<GstMasterDockWidget> dockGuard(g_dock_widget);
-	QTimer::singleShot(350, g_dock_widget, [dockGuard]() {
+	QTimer::singleShot(350, g_dock_widget, [dockGuard, port, mount]() {
 		if (!dockGuard)
 			return;
-		obs_enum_sources([](void *, obs_source_t *src) -> bool {
+
+		struct RefreshCtx {
+			std::string port;
+			std::string mount;
+			std::vector<obs_source_t *> targets;
+		} ctx{ port, mount, {} };
+
+		obs_enum_sources([](void *param, obs_source_t *src) -> bool {
 			if (!src) return true;
+			auto *c = static_cast<RefreshCtx *>(param);
 			const char *id = obs_source_get_id(src);
-			if (id && (strcmp(id, "gstreamer-source") == 0 || strcmp(id, "gstreamer-source-video") == 0)) {
-				obs_data_t *s = obs_source_get_settings(src);
-				if (s) {
-					const char *pipe = obs_data_get_string(s, "pipeline");
-					if (pipe && strstr(pipe, "rtsp://") != nullptr) {
-						obs_source_update(src, s);
-					}
-					obs_data_release(s);
-				}
+			if (!id || (strcmp(id, "gstreamer-source") != 0 && strcmp(id, "gstreamer-source-video") != 0))
+				return true;
+
+			obs_data_t *s = obs_source_get_settings(src);
+			if (!s) return true;
+
+			const char *pipe = obs_data_get_string(s, "pipeline");
+			bool stop_on_hide = obs_data_get_bool(s, "stop_on_hide");
+			obs_data_release(s);
+
+			if (!pipeline_targets_local_rtsp(pipe, c->port, c->mount))
+				return true;
+			if (stop_on_hide && !obs_source_showing(src))
+				return true;
+
+			enum obs_media_state state = obs_source_media_get_state(src);
+			if (state == OBS_MEDIA_STATE_PLAYING ||
+			    state == OBS_MEDIA_STATE_OPENING ||
+			    state == OBS_MEDIA_STATE_BUFFERING) {
+				return true;
 			}
+
+			obs_source_t *ref = obs_source_get_ref(src);
+			if (ref)
+				c->targets.push_back(ref);
 			return true;
-		}, nullptr);
+		}, &ctx);
+
+		for (obs_source_t *src : ctx.targets) {
+			obs_data_t *s = obs_source_get_settings(src);
+			if (s) {
+				obs_source_update(src, s);
+				obs_data_release(s);
+			}
+			obs_source_release(src);
+		}
 	});
 }
 
