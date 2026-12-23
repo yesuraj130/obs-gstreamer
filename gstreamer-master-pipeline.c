@@ -1398,7 +1398,7 @@ static void destroy_d3d11_texture_slot(gst_master_pipeline_t *hub)
 	for (int i = 0; i < GST_MASTER_MAX_GPU_SLOTS; i++)
 	{
 		gst_d3d11_texture_slot_t *slot = &hub->d3d11_slots[i];
-		if (slot->gst_texture && slot->gst_texture != slot->texture)
+		if (slot->gst_texture)
 		{
 			ID3D11Texture2D_Release(slot->gst_texture);
 			slot->gst_texture = NULL;
@@ -3077,6 +3077,24 @@ void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub)
 	g_mutex_unlock(&hub->state_mutex);
 }
 
+void gst_master_pipeline_restore_bus_handler(gst_master_pipeline_t *hub)
+{
+	if (!hub || g_atomic_int_get(&hub->destroying)) return;
+
+	g_mutex_lock(&hub->branch_mutex);
+	GstElement *pipe_ref = (hub->pipe && !g_atomic_int_get(&hub->destroying)) ? gst_object_ref(hub->pipe) : NULL;
+	g_mutex_unlock(&hub->branch_mutex);
+
+	if (!pipe_ref) return;
+	GstBus *bus = gst_element_get_bus(pipe_ref);
+	if (bus)
+	{
+		gst_bus_set_sync_handler(bus, master_bus_sync_handler, hub, NULL);
+		gst_object_unref(bus);
+	}
+	gst_object_unref(pipe_ref);
+}
+
 void gst_master_pipeline_request_keyframe(gst_master_pipeline_t *hub)
 {
 	if (!hub || g_atomic_int_get(&hub->destroying)) return;
@@ -3556,9 +3574,77 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 		if (bus)
 		{
 			gst_bus_set_sync_handler(bus, NULL, NULL, NULL);
+			gst_bus_set_flushing(bus, TRUE);
 			gst_object_unref(bus);
 		}
-		gst_element_set_state(pipe_to_free, GST_STATE_NULL);
+
+		GstStateChangeReturn state_ret = gst_element_set_state(pipe_to_free, GST_STATE_NULL);
+		GstState cur_state = GST_STATE_VOID_PENDING, pend_state = GST_STATE_VOID_PENDING;
+		if (state_ret == GST_STATE_CHANGE_ASYNC)
+			state_ret = gst_element_get_state(pipe_to_free, &cur_state, &pend_state, 500 * GST_MSECOND);
+		else
+			gst_element_get_state(pipe_to_free, &cur_state, &pend_state, 0);
+
+		if (cur_state != GST_STATE_NULL)
+		{
+			blog(LOG_WARNING, "[obs-gstreamer-master] Pipeline %p stayed in %s/%s (ret=%s) after set_state(NULL); forcing children to NULL",
+				(void *)pipe_to_free,
+				gst_element_state_get_name(cur_state),
+				gst_element_state_get_name(pend_state),
+				gst_element_state_change_return_get_name(state_ret));
+
+			if (GST_IS_BIN(pipe_to_free))
+			{
+				GPtrArray *children = g_ptr_array_new_with_free_func(gst_object_unref);
+				GstIterator *it = gst_bin_iterate_elements(GST_BIN(pipe_to_free));
+				if (it)
+				{
+					GValue item = G_VALUE_INIT;
+					while (gst_iterator_next(it, &item) == GST_ITERATOR_OK)
+					{
+						GstElement *child = GST_ELEMENT(g_value_get_object(&item));
+						if (child)
+							g_ptr_array_add(children, gst_object_ref(child));
+						g_value_reset(&item);
+					}
+					g_value_unset(&item);
+					gst_iterator_free(it);
+				}
+
+				for (guint i = 0; i < children->len; i++)
+				{
+					GstElement *child = GST_ELEMENT(g_ptr_array_index(children, i));
+					if (gst_element_is_locked_state(child))
+						gst_element_set_locked_state(child, FALSE);
+					GstState c_cur = GST_STATE_VOID_PENDING, c_pend = GST_STATE_VOID_PENDING;
+					gst_element_get_state(child, &c_cur, &c_pend, 0);
+					if (c_cur != GST_STATE_NULL || c_pend != GST_STATE_VOID_PENDING)
+					{
+						GstStateChangeReturn cret = gst_element_set_state(child, GST_STATE_NULL);
+						if (cret == GST_STATE_CHANGE_ASYNC)
+							gst_element_get_state(child, &c_cur, &c_pend, 250 * GST_MSECOND);
+						else
+							gst_element_get_state(child, &c_cur, &c_pend, 0);
+						if (c_cur != GST_STATE_NULL)
+						{
+							blog(LOG_WARNING, "[obs-gstreamer-master] Stubborn child '%s' in state %s/%s during destroy; removing from pipeline",
+								GST_ELEMENT_NAME(child),
+								gst_element_state_get_name(c_cur),
+								gst_element_state_get_name(c_pend));
+							gst_bin_remove(GST_BIN(pipe_to_free), child);
+						}
+					}
+				}
+				g_ptr_array_unref(children);
+			}
+
+			state_ret = gst_element_set_state(pipe_to_free, GST_STATE_NULL);
+			if (state_ret == GST_STATE_CHANGE_ASYNC)
+				gst_element_get_state(pipe_to_free, &cur_state, &pend_state, 250 * GST_MSECOND);
+			else
+				gst_element_get_state(pipe_to_free, &cur_state, &pend_state, 0);
+		}
+
 		if (appsrc_to_free)
 			gst_object_unref(appsrc_to_free);
 		if (tee_to_free)

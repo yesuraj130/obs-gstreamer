@@ -195,6 +195,7 @@ gst_master_branch_t *gst_master_pipeline_link_branch_deferred_with_error_cb(gst_
 void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch);
 void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active);
 void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub);
+void gst_master_pipeline_restore_bus_handler(gst_master_pipeline_t *hub);
 void gst_master_pipeline_set_branch_error_cb(gst_master_pipeline_t *hub, gst_master_branch_t *branch, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
 void gst_master_pipeline_set_branch_aux_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *aux_element);
 void gst_master_pipeline_add_branch_extra_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *elem);

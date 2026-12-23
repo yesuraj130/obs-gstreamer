@@ -218,6 +218,7 @@ static std::vector<std::shared_ptr<GstMasterHub>> g_master_hubs;
 
 class GstMasterDockWidget;
 static GstMasterDockWidget *g_dock_widget = nullptr;
+static bool g_exiting = false;
 static void stop_destination(GstMasterHub *hub, GstDestination *dest);
 static void schedule_rtsp_source_refresh(const std::string &port, const std::string &mount);
 static void refresh_dock_table();
@@ -608,6 +609,9 @@ static gst_master_pipeline_t *ensure_master_pipeline(GstMasterHub *hub)
 
 static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 {
+	if (g_exiting)
+		return false;
+
 	stop_destination(hub, dest);
 
 	gst_master_pipeline_t *master_pipe = ensure_master_pipeline(hub);
@@ -2100,10 +2104,34 @@ static void refresh_dock_table()
  * -------------------------------------------------------------------------- */
 extern "C" {
 
+static void stop_all_hub_pipelines(const char *reason)
+{
+	blog(LOG_INFO, "[obs-gstreamer-dock] Stopping all active Master Hubs (%s)", reason ? reason : "cleanup");
+	for (auto &hub : g_master_hubs) {
+		for (auto &dest : hub->destinations) {
+			stop_destination(hub.get(), dest.get());
+		}
+		cleanup_unused_master_pipeline(hub.get());
+	}
+	export_dock_status_json();
+	if (g_dock_widget) {
+		g_dock_widget->refreshTable();
+	}
+}
+
 static void on_frontend_event(enum obs_frontend_event event, void *private_data)
 {
 	(void)private_data;
-	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+	if (event == OBS_FRONTEND_EVENT_EXIT) {
+		g_exiting = true;
+		stop_all_hub_pipelines("OBS_FRONTEND_EVENT_EXIT");
+		return;
+	}
+	if (event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP) {
+		stop_all_hub_pipelines("OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP");
+		return;
+	}
+	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING && !g_exiting) {
 		if (g_master_hubs.empty()) {
 			auto defaultHub = std::make_shared<GstMasterHub>();
 			defaultHub->name = "Program Master Hub";
@@ -2184,11 +2212,14 @@ void gstreamer_dock_register(void)
 
 void gstreamer_dock_unregister(void)
 {
-	/* Stop all active destinations on all master hubs */
+	g_exiting = true;
+
+	/* Stop any remaining active destinations and clean up any leftover master pipelines */
 	for (auto &hub : g_master_hubs) {
 		for (auto &dest : hub->destinations) {
 			stop_destination(hub.get(), dest.get());
 		}
+		cleanup_unused_master_pipeline(hub.get());
 	}
 
 	g_master_hubs.clear();
