@@ -47,6 +47,7 @@ struct gst_master_branch
 	gst_master_pipeline_t *hub;
 	GstElement *bin;
 	GstElement *aux_element;
+	GPtrArray *extra_elements;
 	GstPad *tee_pad;
 	GstPad *sink_pad;
 	gulong keyframe_probe_id;
@@ -196,6 +197,7 @@ void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_maste
 void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub);
 void gst_master_pipeline_set_branch_error_cb(gst_master_pipeline_t *hub, gst_master_branch_t *branch, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
 void gst_master_pipeline_set_branch_aux_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *aux_element);
+void gst_master_pipeline_add_branch_extra_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *elem);
 void gst_master_pipeline_set_gpu_buffer_slots(gst_master_pipeline_t *hub, int slots);
 gst_master_branch_t *gst_master_branch_ref(gst_master_branch_t *branch);
 void gst_master_branch_unref(gst_master_branch_t *branch);

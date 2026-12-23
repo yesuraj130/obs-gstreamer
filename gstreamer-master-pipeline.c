@@ -531,6 +531,20 @@ static gst_master_branch_t *find_owning_branch_locked(gst_master_pipeline_t *hub
 				found = b;
 				break;
 			}
+			if (b && b->extra_elements)
+			{
+				for (guint j = 0; j < b->extra_elements->len; j++)
+				{
+					GstObject *extra = GST_OBJECT(g_ptr_array_index(b->extra_elements, j));
+					if (extra == cur)
+					{
+						found = b;
+						break;
+					}
+				}
+				if (found)
+					break;
+			}
 		}
 		if (found || (hub->pipe && cur == GST_OBJECT(hub->pipe)))
 			break;
@@ -2432,6 +2446,8 @@ void gst_master_branch_unref(gst_master_branch_t *branch)
 	{
 		if (branch->error_user_data_destroy && branch->error_user_data)
 			branch->error_user_data_destroy(branch->error_user_data);
+		if (branch->extra_elements)
+			g_ptr_array_unref(branch->extra_elements);
 		bfree(branch->name);
 		bfree(branch);
 	}
@@ -2482,6 +2498,29 @@ void gst_master_pipeline_set_branch_aux_element(gst_master_pipeline_t *hub, gst_
 		gst_object_unref(old_aux);
 }
 
+void gst_master_pipeline_add_branch_extra_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *elem)
+{
+	if (!hub || !branch || !elem) return;
+	g_mutex_lock(&hub->branch_mutex);
+	if (!branch->detaching)
+	{
+		if (!branch->extra_elements)
+			branch->extra_elements = g_ptr_array_new_with_free_func(gst_object_unref);
+		bool exists = false;
+		for (guint i = 0; i < branch->extra_elements->len; i++)
+		{
+			if (g_ptr_array_index(branch->extra_elements, i) == elem)
+			{
+				exists = true;
+				break;
+			}
+		}
+		if (!exists)
+			g_ptr_array_add(branch->extra_elements, gst_object_ref(elem));
+	}
+	g_mutex_unlock(&hub->branch_mutex);
+}
+
 void gst_master_pipeline_set_gpu_buffer_slots(gst_master_pipeline_t *hub, int slots)
 {
 	if (!hub) return;
@@ -2501,6 +2540,7 @@ static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_
 	GstPad *sink_pad = NULL;
 	GstElement *bin = NULL;
 	GstElement *aux = NULL;
+	GPtrArray *extra_elements = NULL;
 	gulong keyframe_probe_id = 0;
 	GstElement *pipe_ref = hub->pipe ? gst_object_ref(hub->pipe) : NULL;
 	GstElement *tee_ref = hub->tee ? gst_object_ref(hub->tee) : NULL;
@@ -2514,6 +2554,8 @@ static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_
 		branch->bin = NULL;
 		aux = branch->aux_element;
 		branch->aux_element = NULL;
+		extra_elements = branch->extra_elements;
+		branch->extra_elements = NULL;
 		keyframe_probe_id = branch->keyframe_probe_id;
 		branch->keyframe_probe_id = 0;
 	}
@@ -2541,6 +2583,7 @@ static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_
 	if (sink_pad) gst_object_unref(sink_pad);
 	if (bin) gst_object_unref(bin);
 	if (aux) gst_object_unref(aux);
+	if (extra_elements) g_ptr_array_unref(extra_elements);
 	if (tee_ref) gst_object_unref(tee_ref);
 	if (pipe_ref) gst_object_unref(pipe_ref);
 
@@ -2872,6 +2915,8 @@ static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch
 	branch->bin = NULL;
 	GstElement *aux = branch->aux_element;
 	branch->aux_element = NULL;
+	GPtrArray *extra_elements = branch->extra_elements;
+	branch->extra_elements = NULL;
 	GstElement *pipe_ref = hub->pipe ? gst_object_ref(hub->pipe) : NULL;
 	GstElement *tee_ref = hub->tee ? gst_object_ref(hub->tee) : NULL;
 	g_mutex_unlock(&hub->branch_mutex);
@@ -2949,6 +2994,8 @@ static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch
 
 	if (aux)
 		gst_object_unref(aux);
+	if (extra_elements)
+		g_ptr_array_unref(extra_elements);
 	if (sink_pad)
 		gst_object_unref(sink_pad);
 	if (tee_ref)
@@ -2980,26 +3027,25 @@ void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_maste
 	if (!hub || !branch) return;
 	if (g_atomic_int_get(&branch->failed)) return;
 
+	bool do_update = false;
 	g_mutex_lock(&hub->branch_mutex);
-	bool is_detaching = branch->detaching;
-	g_mutex_unlock(&hub->branch_mutex);
-	if (is_detaching && active) return;
-
 	if (active)
 	{
-		if (g_atomic_int_compare_and_exchange(&branch->active, 0, 1))
+		if (!branch->detaching && g_atomic_int_compare_and_exchange(&branch->active, 0, 1))
 		{
 			g_atomic_int_set(&branch->waiting_for_keyframe, 1);
-			update_active_destinations(hub, 1);
+			do_update = true;
 		}
 	}
 	else
 	{
 		if (g_atomic_int_compare_and_exchange(&branch->active, 1, 0))
-		{
-			update_active_destinations(hub, -1);
-		}
+			do_update = true;
 	}
+	g_mutex_unlock(&hub->branch_mutex);
+
+	if (do_update)
+		update_active_destinations(hub, active ? 1 : -1);
 }
 
 void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub)
