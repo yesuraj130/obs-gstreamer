@@ -1,22 +1,246 @@
 /*
- * obs-gstreamer: RTSP Server and Branch Management
+ * obs-gstreamer: Unified Single-Pipeline Output Branches (RTSP, TCP, Custom)
  *
- * Dedicated RTSP streaming sink:
- * - Manages RTSP server ports, socket pooling, and mount points
- * - Manages client lifecycle (connect/disconnect, appsrc feed)
- * - Communicates with master pipeline for immediate keyframe delivery
+ * All outputs attach directly to the master pipeline's hub_tee so every output
+ * shares the exact same GstPipeline, monotonic GstClock, and base_time with
+ * no appsink/appsrc bridge or manual PTS rebasing.
  */
 
 #include "gstreamer-rtspserver.h"
 #include "gstreamer-helper.h"
 #include <obs-module.h>
 #include <gst/gst.h>
-#include <gst/app/gstappsrc.h>
-#include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
 #include <gst/rtsp-server/rtsp-server.h>
 #include <stdio.h>
 #include <string.h>
+
+/* --------------------------------------------------------------------------
+ * Custom GstRTSPMedia & GstRTSPMediaFactory sharing master hub->pipe
+ * -------------------------------------------------------------------------- */
+
+static gint g_hub_rtpbin_seq = 0;
+
+typedef struct _HubRTSPMedia {
+	GstRTSPMedia parent;
+	gst_master_pipeline_t *hub;
+	gst_master_branch_t *master_branch;
+	GstElement *branch_bin;
+	GstElement *rtpbin;
+	char *branch_name;
+} HubRTSPMedia;
+
+typedef struct _HubRTSPMediaClass {
+	GstRTSPMediaClass parent_class;
+} HubRTSPMediaClass;
+
+GType hub_rtsp_media_get_type(void);
+#define HUB_TYPE_RTSP_MEDIA (hub_rtsp_media_get_type())
+#define HUB_RTSP_MEDIA(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), HUB_TYPE_RTSP_MEDIA, HubRTSPMedia))
+
+G_DEFINE_TYPE(HubRTSPMedia, hub_rtsp_media, GST_TYPE_RTSP_MEDIA)
+
+static GstElement *hub_rtsp_media_create_rtpbin(GstRTSPMedia *media)
+{
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
+	gchar *name = g_strdup_printf("hub_rtpbin_%d", g_atomic_int_add(&g_hub_rtpbin_seq, 1) + 1);
+	GstElement *rtpbin = gst_element_factory_make("rtpbin", name);
+	g_free(name);
+
+	g_clear_object(&self->rtpbin);
+	if (rtpbin)
+		self->rtpbin = gst_object_ref(rtpbin);
+	return rtpbin;
+}
+
+static gboolean hub_rtsp_media_unprepare(GstRTSPMedia *media)
+{
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
+	gst_master_pipeline_t *hub = self->hub;
+	gst_master_branch_t *branch = self->master_branch;
+	self->master_branch = NULL;
+	GstElement *hub_pipe = hub ? gst_master_pipeline_get_pipe(hub) : NULL;
+
+	/* Detach only this RTSP mount's branch bin from hub_tee */
+	if (hub && branch)
+		gst_master_pipeline_detach_branch(hub, branch);
+
+	/* Leave every GstRTSPStream cleanly from hub->pipe so no elements remain orphaned */
+	if (hub_pipe && self->rtpbin) {
+		guint n_streams = gst_rtsp_media_n_streams(media);
+		for (guint i = 0; i < n_streams; i++) {
+			GstRTSPStream *stream = gst_rtsp_media_get_stream(media, i);
+			if (stream)
+				gst_rtsp_stream_leave_bin(stream, GST_BIN(hub_pipe), self->rtpbin);
+		}
+		gst_element_set_state(self->rtpbin, GST_STATE_NULL);
+		if (GST_OBJECT_PARENT(self->rtpbin) == GST_OBJECT(hub_pipe))
+			gst_bin_remove(GST_BIN(hub_pipe), self->rtpbin);
+	}
+
+	/* Swap media onto a dummy pipeline so parent unprepare never sets hub->pipe to NULL */
+	GstPipeline *dummy = GST_PIPELINE(gst_pipeline_new("hub-rtsp-dummy"));
+	if (dummy) {
+		gst_rtsp_media_take_pipeline(media, dummy);
+		if (self->rtpbin && GST_OBJECT_PARENT(self->rtpbin) == NULL)
+			gst_bin_add(GST_BIN(dummy), self->rtpbin);
+	}
+
+	gboolean ret = GST_RTSP_MEDIA_CLASS(hub_rtsp_media_parent_class)->unprepare(media);
+
+	g_clear_object(&self->rtpbin);
+	g_clear_object(&self->branch_bin);
+	return ret;
+}
+
+static void hub_rtsp_media_finalize(GObject *object)
+{
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(object);
+	g_clear_object(&self->rtpbin);
+	g_clear_object(&self->branch_bin);
+	bfree(self->branch_name);
+	self->branch_name = NULL;
+	G_OBJECT_CLASS(hub_rtsp_media_parent_class)->finalize(object);
+}
+
+static void hub_rtsp_media_class_init(HubRTSPMediaClass *klass)
+{
+	GObjectClass *gobject_class = G_OBJECT_CLASS(klass);
+	GstRTSPMediaClass *media_class = GST_RTSP_MEDIA_CLASS(klass);
+
+	gobject_class->finalize = hub_rtsp_media_finalize;
+	media_class->create_rtpbin = hub_rtsp_media_create_rtpbin;
+	media_class->unprepare = hub_rtsp_media_unprepare;
+}
+
+static void hub_rtsp_media_init(HubRTSPMedia *self)
+{
+	UNUSED_PARAMETER(self);
+}
+
+typedef struct _HubRTSPMediaFactory {
+	GstRTSPMediaFactory parent;
+	gst_master_pipeline_t *hub;
+	char *branch_name;
+	char *launch_str;
+} HubRTSPMediaFactory;
+
+typedef struct _HubRTSPMediaFactoryClass {
+	GstRTSPMediaFactoryClass parent_class;
+} HubRTSPMediaFactoryClass;
+
+GType hub_rtsp_media_factory_get_type(void);
+#define HUB_TYPE_RTSP_MEDIA_FACTORY (hub_rtsp_media_factory_get_type())
+#define HUB_RTSP_MEDIA_FACTORY(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), HUB_TYPE_RTSP_MEDIA_FACTORY, HubRTSPMediaFactory))
+
+G_DEFINE_TYPE(HubRTSPMediaFactory, hub_rtsp_media_factory, GST_TYPE_RTSP_MEDIA_FACTORY)
+
+static GstElement *hub_rtsp_media_factory_create_element(GstRTSPMediaFactory *factory, const GstRTSPUrl *url)
+{
+	UNUSED_PARAMETER(url);
+	HubRTSPMediaFactory *self = HUB_RTSP_MEDIA_FACTORY(factory);
+	if (!self->launch_str || !self->launch_str[0])
+		return NULL;
+
+	GError *err = NULL;
+	GstElement *bin = gst_parse_bin_from_description(self->launch_str, TRUE, &err);
+	if (err || !bin) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse RTSP branch bin '%s' (%s): %s",
+			self->branch_name ? self->branch_name : "RTSP",
+			self->launch_str,
+			err ? err->message : "unknown error");
+		if (err) g_error_free(err);
+		if (bin) gst_object_unref(bin);
+		return NULL;
+	}
+
+	return bin;
+}
+
+static GstElement *hub_rtsp_media_factory_create_pipeline(GstRTSPMediaFactory *factory, GstRTSPMedia *media)
+{
+	UNUSED_PARAMETER(media);
+	HubRTSPMediaFactory *self = HUB_RTSP_MEDIA_FACTORY(factory);
+	GstElement *pipe = self->hub ? gst_master_pipeline_get_pipe(self->hub) : NULL;
+	if (!pipe)
+		return NULL;
+	return GST_ELEMENT(gst_object_ref(pipe));
+}
+
+static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *factory, const GstRTSPUrl *url)
+{
+	HubRTSPMediaFactory *self = HUB_RTSP_MEDIA_FACTORY(factory);
+	if (!self->hub || !gst_master_pipeline_get_pipe(self->hub))
+		return NULL;
+
+	GstRTSPMedia *media = GST_RTSP_MEDIA_FACTORY_CLASS(hub_rtsp_media_factory_parent_class)->construct(factory, url);
+	if (!media)
+		return NULL;
+
+	HubRTSPMedia *hub_media = HUB_RTSP_MEDIA(media);
+	hub_media->hub = self->hub;
+	bfree(hub_media->branch_name);
+	hub_media->branch_name = bstrdup(self->branch_name ? self->branch_name : "RTSP");
+
+	g_clear_object(&hub_media->branch_bin);
+	hub_media->branch_bin = gst_rtsp_media_get_element(media);
+
+	GstClock *hub_clock = gst_master_pipeline_get_clock(self->hub);
+	if (hub_clock)
+		gst_rtsp_media_set_clock(media, hub_clock);
+	gst_rtsp_media_set_eos_shutdown(media, FALSE);
+	gst_rtsp_media_set_reusable(media, FALSE);
+	gst_rtsp_media_set_suspend_mode(media, GST_RTSP_SUSPEND_MODE_NONE);
+
+	/* gst_rtsp_media_take_pipeline already added branch_bin to hub->pipe; link it to hub_tee */
+	hub_media->master_branch = gst_master_pipeline_link_branch(
+		self->hub, hub_media->branch_bin, hub_media->branch_name, true);
+	if (!hub_media->master_branch) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to link RTSP branch '%s' to hub_tee",
+			hub_media->branch_name);
+		GstElement *hub_pipe = gst_master_pipeline_get_pipe(self->hub);
+		if (hub_pipe && hub_media->branch_bin &&
+		    GST_OBJECT_PARENT(hub_media->branch_bin) == GST_OBJECT(hub_pipe)) {
+			gst_element_set_state(hub_media->branch_bin, GST_STATE_NULL);
+			gst_bin_remove(GST_BIN(hub_pipe), hub_media->branch_bin);
+		}
+		g_object_unref(media);
+		return NULL;
+	}
+
+	return media;
+}
+
+static void hub_rtsp_media_factory_finalize(GObject *object)
+{
+	HubRTSPMediaFactory *self = HUB_RTSP_MEDIA_FACTORY(object);
+	bfree(self->branch_name);
+	self->branch_name = NULL;
+	bfree(self->launch_str);
+	self->launch_str = NULL;
+	self->hub = NULL;
+	G_OBJECT_CLASS(hub_rtsp_media_factory_parent_class)->finalize(object);
+}
+
+static void hub_rtsp_media_factory_class_init(HubRTSPMediaFactoryClass *klass)
+{
+	GObjectClass *gobject_class = G_OBJECT_CLASS(klass);
+	GstRTSPMediaFactoryClass *mf_class = GST_RTSP_MEDIA_FACTORY_CLASS(klass);
+
+	gobject_class->finalize = hub_rtsp_media_factory_finalize;
+	mf_class->create_element = hub_rtsp_media_factory_create_element;
+	mf_class->create_pipeline = hub_rtsp_media_factory_create_pipeline;
+	mf_class->construct = hub_rtsp_media_factory_construct;
+}
+
+static void hub_rtsp_media_factory_init(HubRTSPMediaFactory *self)
+{
+	gst_rtsp_media_factory_set_media_gtype(GST_RTSP_MEDIA_FACTORY(self), HUB_TYPE_RTSP_MEDIA);
+}
+
+/* --------------------------------------------------------------------------
+ * RTSP Server Pooling & Branch Tracking
+ * -------------------------------------------------------------------------- */
 
 struct gst_hub_server_entry {
 	char *service;
@@ -35,16 +259,16 @@ struct gst_hub_branch {
 	bool active;
 	bool is_pipeline;
 	bool is_tcp;
-	bool has_first_pts;
-	GstClockTime first_pts;
 	int client_count;
-	GstElement *appsrc;
+	volatile gint tcp_flowing;
+	gulong tcp_gate_probe_id;
+	GstElement *tcp_in_q;
 	GstElement *tcp_sink;
 	GstElement *pipe;
 	GMutex lock;
 
 	gst_master_pipeline_t *pipeline;
-	gst_pipeline_subscriber_t *sub;
+	gst_master_branch_t *master_branch;
 
 	struct gst_hub_server_entry *server_entry;
 	GstRTSPMediaFactory *factory;
@@ -67,10 +291,8 @@ static void stop_branch_internal(struct gst_hub_branch *branch);
 static struct gst_hub_server_entry *get_or_create_rtsp_server(const char *service)
 {
 	const char *srv = (service && *service) ? service : "8554";
-	for (struct gst_hub_server_entry *s = g_server_entries; s; s = s->next)
-	{
-		if (g_strcmp0(s->service, srv) == 0)
-		{
+	for (struct gst_hub_server_entry *s = g_server_entries; s; s = s->next) {
+		if (g_strcmp0(s->service, srv) == 0) {
 			s->ref_count++;
 			blog(LOG_INFO, "[obs-gstreamer-rtspserver] Reusing RTSP server on port %s (refcount=%d)", srv, s->ref_count);
 			return s;
@@ -148,49 +370,54 @@ static void release_rtsp_server(struct gst_hub_server_entry *entry)
 	bfree(entry);
 }
 
-static void rtsp_frame_cb(GstBuffer *buf, bool is_keyframe, gpointer user_data)
+static GstPadProbeReturn tcp_gate_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
 {
+	UNUSED_PARAMETER(pad);
+	UNUSED_PARAMETER(info);
 	struct gst_hub_branch *branch = (struct gst_hub_branch *)user_data;
-	if (!branch || !buf) return;
+	if (!branch || !g_atomic_int_get(&branch->tcp_flowing))
+		return GST_PAD_PROBE_DROP;
+	return GST_PAD_PROBE_OK;
+}
 
-	g_mutex_lock(&branch->lock);
-	if (!branch->active || !branch->appsrc) {
-		g_mutex_unlock(&branch->lock);
-		return;
+static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
+{
+	const char *default_desc = is_hevc
+		? "queue name=rtsp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+		  "video/x-h265, stream-format=byte-stream, alignment=au ! "
+		  "h265parse config-interval=-1 ! rtph265pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency"
+		: "queue name=rtsp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+		  "video/x-h264, stream-format=byte-stream, alignment=au ! "
+		  "h264parse config-interval=-1 ! rtph264pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency";
+
+	if (!rtsp_pipeline || !rtsp_pipeline[0] ||
+	    (is_hevc && strstr(rtsp_pipeline, "rtph264pay") != NULL)) {
+		return bstrdup(default_desc);
 	}
 
-	if (!branch->has_first_pts) {
-		if (!is_keyframe) {
-			g_mutex_unlock(&branch->lock);
-			return;
+	gchar *trimmed = g_strstrip(g_strdup(rtsp_pipeline));
+	if (trimmed[0] == '(') {
+		size_t len = strlen(trimmed);
+		if (len >= 2 && trimmed[len - 1] == ')') {
+			trimmed[len - 1] = '\0';
+			gchar *inner = g_strstrip(g_strdup(trimmed + 1));
+			g_free(trimmed);
+			trimmed = inner;
 		}
-		branch->first_pts = GST_BUFFER_PTS_IS_VALID(buf) ? GST_BUFFER_PTS(buf) : 0;
-		branch->has_first_pts = true;
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] Keyframe delivered to '%s' (first_pts=%" GST_TIME_FORMAT "), client playback starting",
-			branch->name ? branch->name : "branch", GST_TIME_ARGS(branch->first_pts));
 	}
 
-	GstBuffer *out_buf = gst_buffer_copy(buf);
-	if (GST_BUFFER_PTS_IS_VALID(out_buf) && GST_BUFFER_PTS(out_buf) >= branch->first_pts) {
-		GST_BUFFER_PTS(out_buf) -= branch->first_pts;
+	char *result = NULL;
+	if (g_str_has_prefix(trimmed, "queue")) {
+		result = bstrdup(trimmed);
 	} else {
-		GST_BUFFER_PTS(out_buf) = 0;
+		gchar *joined = g_strdup_printf(
+			"queue name=rtsp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! %s",
+			trimmed);
+		result = bstrdup(joined);
+		g_free(joined);
 	}
-
-	if (GST_BUFFER_DTS_IS_VALID(out_buf) && GST_BUFFER_DTS(out_buf) >= branch->first_pts) {
-		GST_BUFFER_DTS(out_buf) -= branch->first_pts;
-	} else if (GST_BUFFER_DTS_IS_VALID(out_buf)) {
-		GST_BUFFER_DTS(out_buf) = 0;
-	}
-
-	GstElement *appsrc = gst_object_ref(branch->appsrc);
-	g_mutex_unlock(&branch->lock);
-
-	GstFlowReturn ret = gst_app_src_push_buffer(GST_APP_SRC(appsrc), out_buf);
-	if (ret != GST_FLOW_OK && ret != GST_FLOW_FLUSHING) {
-		// Non-fatal flow status
-	}
-	gst_object_unref(appsrc);
+	g_free(trimmed);
+	return result;
 }
 
 struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
@@ -243,7 +470,6 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 		}
 	}
 
-	/* Collision check: ensure another active branch isn't already using the same port and mount */
 	for (struct gst_hub_branch *b = g_branches; b; b = b->next) {
 		if (b->active && g_strcmp0(b->service, requested_service) == 0 &&
 		    g_strcmp0(b->mount_point, requested_mount) == 0) {
@@ -260,6 +486,10 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 		return NULL;
 	}
 
+	const char *pipe_codec = gst_master_pipeline_get_codec(pipeline);
+	bool is_hevc = (pipe_codec && g_strcmp0(pipe_codec, "h265") == 0) ||
+	               (encoder_type && (strstr(encoder_type, "h265") || strstr(encoder_type, "hevc")));
+
 	struct gst_hub_branch *branch = bzalloc(sizeof(struct gst_hub_branch));
 	branch->name = bstrdup(name ? name : "Output");
 	branch->service = bstrdup(requested_service);
@@ -268,8 +498,15 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->server_entry = server_entry;
 	g_mutex_init(&branch->lock);
 
-	GstRTSPMediaFactory *factory = gst_rtsp_media_factory_new();
+	HubRTSPMediaFactory *hub_factory = g_object_new(HUB_TYPE_RTSP_MEDIA_FACTORY, NULL);
+	hub_factory->hub = pipeline;
+	hub_factory->branch_name = bstrdup(branch->name);
+	hub_factory->launch_str = build_rtsp_branch_desc(rtsp_pipeline, is_hevc);
+
+	GstRTSPMediaFactory *factory = GST_RTSP_MEDIA_FACTORY(hub_factory);
 	gst_rtsp_media_factory_set_shared(factory, TRUE);
+	gst_rtsp_media_factory_set_suspend_mode(factory, GST_RTSP_SUSPEND_MODE_NONE);
+	gst_rtsp_media_factory_set_stop_on_disconnect(factory, FALSE);
 
 	GstRTSPLowerTrans proto_mask = GST_RTSP_LOWER_TRANS_UDP | GST_RTSP_LOWER_TRANS_UDP_MCAST | GST_RTSP_LOWER_TRANS_TCP;
 	if (protocols && g_strcmp0(protocols, "tcp") == 0) {
@@ -283,42 +520,19 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	}
 	gst_rtsp_media_factory_set_protocols(factory, proto_mask);
 
-	const char *pipe_codec = gst_master_pipeline_get_codec(pipeline);
-	bool is_hevc = (pipe_codec && g_strcmp0(pipe_codec, "h265") == 0) ||
-	               (encoder_type && (strstr(encoder_type, "h265") || strstr(encoder_type, "hevc")));
-
-	const char *launch_str = NULL;
-	if (rtsp_pipeline && rtsp_pipeline[0] &&
-	    !(is_hevc && strstr(rtsp_pipeline, "rtph264pay") != NULL)) {
-		launch_str = rtsp_pipeline;
-	} else if (is_hevc) {
-		launch_str = "( appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
-		             "caps=\"video/x-h265, stream-format=byte-stream, alignment=au\" ! "
-		             "h265parse ! rtph265pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency )";
-	} else {
-		launch_str = "( appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
-		             "caps=\"video/x-h264, stream-format=byte-stream, alignment=au\" ! "
-		             "h264parse ! rtph264pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency )";
-	}
-
-	gst_rtsp_media_factory_set_launch(factory, launch_str);
 	g_signal_connect(factory, "media-configure", G_CALLBACK(media_configure_cb), branch);
 	/* gst_rtsp_mount_points_add_factory takes ownership of one ref; ref it so branch->factory owns a second ref */
 	gst_rtsp_mount_points_add_factory(server_entry->mounts, branch->mount_point, (GstRTSPMediaFactory *)g_object_ref(factory));
 
 	branch->factory = factory;
 	branch->active = true;
-	branch->sub = NULL;
 
 	branch->next = g_branches;
 	g_branches = branch;
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Launching RTSP Media Pipeline for '%s' (url=rtsp://0.0.0.0:%s%s, codec=%s): %s",
-		branch->name ? branch->name : "branch",
-		branch->service ? branch->service : "8554",
-		branch->mount_point ? branch->mount_point : "/live",
-		is_hevc ? "h265" : "h264",
-		launch_str);
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Registered unified-pipeline RTSP mount '%s' (url=rtsp://0.0.0.0:%s%s, codec=%s): %s",
+		branch->name, branch->service, branch->mount_point,
+		is_hevc ? "h265" : "h264", hub_factory->launch_str);
 
 	g_mutex_unlock(&g_hub_mutex);
 	return branch;
@@ -375,121 +589,73 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 
 	char *launch_str = NULL;
 	GError *err = NULL;
-	GstElement *pipe = NULL;
+	GstElement *bin = NULL;
 
-	if (strstr(user_pipe, "appsrc") != NULL) {
-		launch_str = g_strdup(user_pipe);
-		pipe = gstreamer_parse_launch_checked(launch_str, &err);
-	} else if (custom_pipe_needs_decoder(user_pipe)) {
+	if (custom_pipe_needs_decoder(user_pipe)) {
 		launch_str = g_strdup_printf(
-			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=true "
-			"caps=\"%s\" ! %s ! decodebin ! videoconvert ! %s",
+			"queue name=custom_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"%s ! %s ! decodebin ! videoconvert ! %s",
 			caps_str, parser_str, user_pipe);
-		pipe = gstreamer_parse_launch_checked(launch_str, &err);
+		bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
 	} else {
 		launch_str = g_strdup_printf(
-			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=true "
-			"caps=\"%s\" ! %s",
+			"queue name=custom_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"%s ! %s",
 			caps_str, user_pipe);
-		pipe = gstreamer_parse_launch_checked(launch_str, &err);
-		if (err || !pipe) {
+		bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
+		if (err || !bin) {
 			if (err) g_clear_error(&err);
-			if (pipe) {
-				gst_object_unref(pipe);
-				pipe = NULL;
+			if (bin) {
+				gst_object_unref(bin);
+				bin = NULL;
 			}
 			g_free(launch_str);
 			launch_str = g_strdup_printf(
-				"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=true "
-				"caps=\"%s\" ! %s ! decodebin ! videoconvert ! %s",
+				"queue name=custom_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"%s ! %s ! decodebin ! videoconvert ! %s",
 				caps_str, parser_str, user_pipe);
-			pipe = gstreamer_parse_launch_checked(launch_str, &err);
+			bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
 		}
 	}
 
-	if (err || !pipe) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse custom branch pipeline '%s' (%s): %s",
+	if (err || !bin) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse custom branch bin '%s' (%s): %s",
 			name ? name : "Custom", launch_str ? launch_str : "", err ? err->message : "unknown error");
 		if (err) g_error_free(err);
-		if (pipe) gst_object_unref(pipe);
+		if (bin) gst_object_unref(bin);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
 
-	GstElement *appsrc = gst_bin_get_by_name(GST_BIN(pipe), "appsrc_video");
-	if (!appsrc) {
-		appsrc = gst_bin_get_by_name(GST_BIN(pipe), "hub_appsrc");
-	}
-	if (!appsrc) {
-		GstIterator *it = gst_bin_iterate_elements(GST_BIN(pipe));
-		GValue item = G_VALUE_INIT;
-		while (it && gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
-			GstElement *elem = GST_ELEMENT(g_value_get_object(&item));
-			if (elem && GST_IS_APP_SRC(elem)) {
-				appsrc = GST_ELEMENT(gst_object_ref(elem));
-				g_value_unset(&item);
-				break;
-			}
-			g_value_unset(&item);
-		}
-		if (it) gst_iterator_free(it);
-	}
-
-	if (!appsrc) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Custom branch pipeline '%s' has no appsrc element",
+	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch(
+		pipeline, bin, name ? name : "Custom Pipeline", true);
+	if (!master_branch) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach custom branch '%s' to hub_tee",
 			name ? name : "Custom");
-		gst_object_unref(pipe);
+		gst_object_ref_sink(bin);
+		gst_object_unref(bin);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
-
-	gst_app_src_set_stream_type(GST_APP_SRC(appsrc), GST_APP_STREAM_TYPE_STREAM);
-	gst_app_src_set_latency(GST_APP_SRC(appsrc), 0, 0);
 
 	struct gst_hub_branch *branch = bzalloc(sizeof(struct gst_hub_branch));
 	branch->name = bstrdup(name ? name : "Custom Pipeline");
 	branch->is_pipeline = true;
 	branch->pipeline = pipeline;
-	branch->pipe = pipe;
-	branch->appsrc = appsrc;
+	branch->master_branch = master_branch;
 	branch->active = true;
 	g_mutex_init(&branch->lock);
-
-	if (gst_element_set_state(branch->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Custom branch pipeline '%s' failed to enter PLAYING state",
-			branch->name);
-		gst_object_unref(branch->appsrc);
-		gst_element_set_state(branch->pipe, GST_STATE_NULL);
-		gst_object_unref(branch->pipe);
-		bfree(branch->name);
-		g_mutex_clear(&branch->lock);
-		bfree(branch);
-		g_free(launch_str);
-		g_mutex_unlock(&g_hub_mutex);
-		return NULL;
-	}
 
 	branch->next = g_branches;
 	g_branches = branch;
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Custom pipeline branch '%s' started (%s): subscribing to master pipeline",
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Custom branch '%s' attached to master hub_tee (%s)",
 		branch->name, launch_str);
 	g_free(launch_str);
 
 	g_mutex_unlock(&g_hub_mutex);
-
-	gst_pipeline_subscriber_t *new_sub = gst_master_pipeline_subscribe(pipeline, rtsp_frame_cb, branch, branch->name);
-	g_mutex_lock(&branch->lock);
-	if (!branch->active) {
-		g_mutex_unlock(&branch->lock);
-		if (new_sub) gst_master_pipeline_unsubscribe(pipeline, new_sub);
-	} else {
-		branch->sub = new_sub;
-		g_mutex_unlock(&branch->lock);
-	}
-
 	return branch;
 }
 
@@ -508,37 +674,26 @@ static void tcp_client_added_cb(GstElement *sink, GObject *socket, gpointer user
 
 	branch->client_count++;
 	int current_clients = branch->client_count;
-	if (current_clients == 1) {
-		branch->has_first_pts = false;
-	}
-	bool need_subscribe = (branch->sub == NULL && branch->pipeline != NULL);
 	gst_master_pipeline_t *pipeline = branch->pipeline;
+	gst_master_branch_t *master_branch = branch->master_branch;
+	bool first_client = (current_clients == 1);
+	if (first_client)
+		g_atomic_int_set(&branch->tcp_flowing, 1);
 	g_mutex_unlock(&branch->lock);
 
-	if (need_subscribe && pipeline) {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (clients=%d): subscribing '%s' to master pipeline",
+	if (first_client && pipeline && master_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (clients=%d): activating '%s' on hub_tee",
 			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
 			current_clients, branch->name ? branch->name : "TCP");
-		gst_pipeline_subscriber_t *new_sub = gst_master_pipeline_subscribe(pipeline, rtsp_frame_cb, branch, branch->name);
-		g_mutex_lock(&branch->lock);
-		if (!branch->active || branch->client_count <= 0 || branch->sub != NULL) {
-			g_mutex_unlock(&branch->lock);
-			if (new_sub) {
-				gst_master_pipeline_unsubscribe(pipeline, new_sub);
-			}
-		} else {
-			branch->sub = new_sub;
-			g_mutex_unlock(&branch->lock);
-		}
+		gst_master_pipeline_set_branch_active(pipeline, master_branch, true);
 	} else {
 		blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (total clients=%d)",
 			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
 			current_clients);
 	}
 
-	if (pipeline) {
+	if (pipeline)
 		gst_master_pipeline_request_keyframe(pipeline);
-	}
 }
 
 static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status, gpointer user_data)
@@ -557,25 +712,21 @@ static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status
 
 	if (branch->client_count > 0) branch->client_count--;
 	int remaining = branch->client_count;
-	gst_pipeline_subscriber_t *sub_to_unsub = NULL;
 	gst_master_pipeline_t *pipeline = branch->pipeline;
-
-	if (remaining == 0) {
-		branch->has_first_pts = false;
-		sub_to_unsub = branch->sub;
-		branch->sub = NULL;
-	}
+	gst_master_branch_t *master_branch = branch->master_branch;
+	if (remaining == 0)
+		g_atomic_int_set(&branch->tcp_flowing, 0);
 	g_mutex_unlock(&branch->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client disconnected on %s:%s (remaining=%d)",
 		branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
 		remaining);
 
-	if (sub_to_unsub && pipeline) {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] All TCP clients disconnected on %s:%s: unsubscribing '%s' from master pipeline",
+	if (remaining == 0 && pipeline && master_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] All TCP clients disconnected on %s:%s: idling '%s' on hub_tee",
 			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
 			branch->name ? branch->name : "TCP");
-		gst_master_pipeline_unsubscribe(pipeline, sub_to_unsub);
+		gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
 	}
 }
 
@@ -628,7 +779,6 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 
 	g_mutex_lock(&g_hub_mutex);
 
-	/* Collision check: ensure another active TCP server branch isn't already bound to the same port */
 	for (struct gst_hub_branch *b = g_branches; b; b = b->next) {
 		if (b->active && b->is_tcp && g_strcmp0(b->service, port_str) == 0 &&
 		    (g_strcmp0(b->host, requested_host) == 0 ||
@@ -652,48 +802,46 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	char *launch_str = NULL;
 	if (g_strcmp0(fmt, "raw") == 0) {
 		launch_str = g_strdup_printf(
-			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
-			"caps=\"%s\" ! %s ! tcpserversink name=tcp_sink",
+			"queue name=tcp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"%s ! %s ! tcpserversink name=tcp_sink async=false",
 			caps_str, parser_str);
 	} else if (g_strcmp0(fmt, "mpegts") == 0) {
 		launch_str = g_strdup_printf(
-			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
-			"caps=\"%s\" ! %s ! mpegtsmux alignment=7 ! tcpserversink name=tcp_sink",
+			"queue name=tcp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"%s ! %s ! mpegtsmux alignment=7 ! tcpserversink name=tcp_sink async=false",
 			caps_str, parser_str);
 	} else {
 		launch_str = g_strdup_printf(
-			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=false "
-			"caps=\"%s\" ! %s ! gdppay ! tcpserversink name=tcp_sink",
+			"queue name=tcp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+			"%s ! %s ! gdppay ! tcpserversink name=tcp_sink async=false",
 			caps_str, parser_str);
 	}
 
 	GError *err = NULL;
-	GstElement *pipe = gstreamer_parse_launch_checked(launch_str, &err);
-	if (err || !pipe) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse TCP server pipeline '%s' (%s): %s",
+	GstElement *bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
+	if (err || !bin) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse TCP server bin '%s' (%s): %s",
 			name ? name : "TCP Server", launch_str ? launch_str : "", err ? err->message : "unknown error");
 		if (err) g_error_free(err);
-		if (pipe) gst_object_unref(pipe);
+		if (bin) gst_object_unref(bin);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
 
-	GstElement *appsrc = gst_bin_get_by_name(GST_BIN(pipe), "appsrc_video");
-	GstElement *tcp_sink = gst_bin_get_by_name(GST_BIN(pipe), "tcp_sink");
-	if (!appsrc || !tcp_sink) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server pipeline '%s' missing appsrc_video or tcp_sink element",
+	GstElement *tcp_in_q = gst_bin_get_by_name(GST_BIN(bin), "tcp_in_q");
+	GstElement *tcp_sink = gst_bin_get_by_name(GST_BIN(bin), "tcp_sink");
+	if (!tcp_in_q || !tcp_sink) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server bin '%s' missing tcp_in_q or tcp_sink element",
 			name ? name : "TCP Server");
-		if (appsrc) gst_object_unref(appsrc);
+		if (tcp_in_q) gst_object_unref(tcp_in_q);
 		if (tcp_sink) gst_object_unref(tcp_sink);
-		gst_object_unref(pipe);
+		gst_object_ref_sink(bin);
+		gst_object_unref(bin);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
-
-	gst_app_src_set_stream_type(GST_APP_SRC(appsrc), GST_APP_STREAM_TYPE_STREAM);
-	gst_app_src_set_latency(GST_APP_SRC(appsrc), 0, 0);
 
 	g_object_set(tcp_sink,
 		"host", requested_host,
@@ -710,26 +858,43 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->is_pipeline = true;
 	branch->is_tcp = true;
 	branch->pipeline = pipeline;
-	branch->pipe = pipe;
-	branch->appsrc = appsrc;
+	branch->tcp_in_q = tcp_in_q;
 	branch->tcp_sink = tcp_sink;
 	branch->active = true;
+	g_atomic_int_set(&branch->tcp_flowing, 0);
 	g_mutex_init(&branch->lock);
+
+	GstPad *q_sink = gst_element_get_static_pad(tcp_in_q, "sink");
+	if (q_sink) {
+		branch->tcp_gate_probe_id = gst_pad_add_probe(
+			q_sink, GST_PAD_PROBE_TYPE_BUFFER, tcp_gate_probe, branch, NULL);
+		gst_object_unref(q_sink);
+	}
 
 	g_signal_connect(tcp_sink, "client-added", G_CALLBACK(tcp_client_added_cb), branch);
 	g_signal_connect(tcp_sink, "client-removed", G_CALLBACK(tcp_client_removed_cb), branch);
 
-	if (gst_element_set_state(branch->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server branch '%s' failed to bind/listen on %s:%s",
-			branch->name, requested_host, port_str);
+	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch(
+		pipeline, bin, branch->name, true);
+	if (!master_branch) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server branch '%s' failed to attach to hub_tee",
+			branch->name);
 		g_mutex_lock(&branch->lock);
 		branch->active = false;
 		g_mutex_unlock(&branch->lock);
-		gst_element_set_state(branch->pipe, GST_STATE_NULL);
+		if (branch->tcp_gate_probe_id && branch->tcp_in_q) {
+			GstPad *pad = gst_element_get_static_pad(branch->tcp_in_q, "sink");
+			if (pad) {
+				gst_pad_remove_probe(pad, branch->tcp_gate_probe_id);
+				gst_object_unref(pad);
+			}
+			branch->tcp_gate_probe_id = 0;
+		}
 		g_signal_handlers_disconnect_by_data(branch->tcp_sink, branch);
 		gst_object_unref(branch->tcp_sink);
-		gst_object_unref(branch->appsrc);
-		gst_object_unref(branch->pipe);
+		gst_object_unref(branch->tcp_in_q);
+		gst_object_ref_sink(bin);
+		gst_object_unref(bin);
 		bfree(branch->name);
 		bfree(branch->host);
 		bfree(branch->service);
@@ -739,11 +904,15 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
+	branch->master_branch = master_branch;
+
+	/* Keep socket listening while keeping the master encoder paused until a TCP client connects */
+	gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
 
 	branch->next = g_branches;
 	g_branches = branch;
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP server branch '%s' listening on tcp://%s:%s (format=%s, codec=%s): %s",
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP server branch '%s' listening on tcp://%s:%s (format=%s, codec=%s, single pipeline hub_tee): %s",
 		branch->name, requested_host, port_str, fmt, is_hevc ? "h265" : "h264", launch_str);
 	g_free(launch_str);
 
@@ -838,31 +1007,12 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 	struct gst_hub_branch *branch = (struct gst_hub_branch *)user_data;
 	if (!branch) return;
 
-	GstElement *element = gst_rtsp_media_get_element(media);
-	if (!element) return;
-
-	GstElement *appsrc = gst_bin_get_by_name(GST_BIN(element), "appsrc_video");
-	if (!appsrc) {
-		blog(LOG_WARNING, "[obs-gstreamer-rtspserver] RTSP media has no appsrc_video");
-		gst_object_unref(element);
-		return;
-	}
-
-	gst_app_src_set_stream_type(GST_APP_SRC(appsrc), GST_APP_STREAM_TYPE_STREAM);
-	gst_app_src_set_latency(GST_APP_SRC(appsrc), 0, 0);
-
 	g_mutex_lock(&branch->lock);
 	if (!branch->active) {
 		g_mutex_unlock(&branch->lock);
-		gst_object_unref(appsrc);
-		gst_object_unref(element);
 		return;
 	}
 
-	if (branch->appsrc) {
-		gst_object_unref(branch->appsrc);
-	}
-	branch->appsrc = appsrc;
 	branch->client_count++;
 	int current_clients = branch->client_count;
 
@@ -875,40 +1025,15 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 		g_signal_connect(media, "unprepared", G_CALLBACK(media_unprepared_cb), branch);
 	}
 
-	if (branch->client_count == 1) {
-		branch->has_first_pts = false;
-	}
-
-	bool need_subscribe = (branch->sub == NULL && branch->pipeline != NULL);
 	gst_master_pipeline_t *pipeline = branch->pipeline;
 	g_mutex_unlock(&branch->lock);
 
-	gst_object_unref(element);
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client connected on %s%s (clients=%d, single pipeline hub_tee)",
+		branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
+		current_clients);
 
-	if (need_subscribe && pipeline) {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client connected on %s%s (clients=%d): subscribing '%s' to master pipeline",
-			branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
-			current_clients, branch->name ? branch->name : "branch");
-		gst_pipeline_subscriber_t *new_sub = gst_master_pipeline_subscribe(pipeline, rtsp_frame_cb, branch, branch->name);
-		g_mutex_lock(&branch->lock);
-		if (!branch->active || branch->client_count <= 0 || branch->sub != NULL) {
-			g_mutex_unlock(&branch->lock);
-			if (new_sub) {
-				gst_master_pipeline_unsubscribe(pipeline, new_sub);
-			}
-		} else {
-			branch->sub = new_sub;
-			g_mutex_unlock(&branch->lock);
-		}
-	} else {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client connected on %s%s (total clients=%d)",
-			branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
-			current_clients);
-	}
-
-	if (pipeline) {
+	if (pipeline)
 		gst_master_pipeline_request_keyframe(pipeline);
-	}
 }
 
 static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
@@ -925,34 +1050,17 @@ static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
 
 	if (branch->client_count > 0) branch->client_count--;
 	int remaining = branch->client_count;
-	gst_pipeline_subscriber_t *sub_to_unsub = NULL;
-	gst_master_pipeline_t *pipeline = branch->pipeline;
 
-	if (branch->client_count == 0) {
-		if (branch->appsrc) {
-			gst_object_unref(branch->appsrc);
-			branch->appsrc = NULL;
-		}
-		if (branch->media) {
-			g_signal_handlers_disconnect_by_data(branch->media, branch);
-			gst_object_unref(branch->media);
-			branch->media = NULL;
-		}
-		sub_to_unsub = branch->sub;
-		branch->sub = NULL;
+	if (branch->client_count == 0 && branch->media) {
+		g_signal_handlers_disconnect_by_data(branch->media, branch);
+		gst_object_unref(branch->media);
+		branch->media = NULL;
 	}
 	g_mutex_unlock(&branch->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client disconnected on %s%s (remaining=%d)",
 		branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
 		remaining);
-
-	if (sub_to_unsub && pipeline) {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] All RTSP clients disconnected on %s%s: unsubscribing '%s' from master pipeline",
-			branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
-			branch->name ? branch->name : "branch");
-		gst_master_pipeline_unsubscribe(pipeline, sub_to_unsub);
-	}
 }
 
 static void stop_branch_internal(struct gst_hub_branch *branch)
@@ -970,29 +1078,25 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	g_mutex_lock(&branch->lock);
 	branch->active = false;
 	branch->client_count = 0;
+	g_atomic_int_set(&branch->tcp_flowing, 0);
 
-	gst_pipeline_subscriber_t *sub_to_unsub = branch->sub;
-	branch->sub = NULL;
+	gst_master_branch_t *master_branch = branch->master_branch;
+	branch->master_branch = NULL;
 	gst_master_pipeline_t *pipeline = branch->pipeline;
 	branch->pipeline = NULL;
 
-	GstElement *appsrc_to_unref = branch->appsrc;
-	branch->appsrc = NULL;
-
+	gulong gate_probe_id = branch->tcp_gate_probe_id;
+	branch->tcp_gate_probe_id = 0;
+	GstElement *tcp_in_q_to_unref = branch->tcp_in_q;
+	branch->tcp_in_q = NULL;
 	GstElement *tcp_sink_to_unref = branch->tcp_sink;
 	branch->tcp_sink = NULL;
 
-	GstElement *pipe_to_stop = NULL;
-	if (branch->is_pipeline) {
-		pipe_to_stop = branch->pipe;
-		branch->pipe = NULL;
-	}
+	GstElement *pipe_to_stop = branch->pipe;
+	branch->pipe = NULL;
 
-	if (branch->media) {
-		g_signal_handlers_disconnect_by_data(branch->media, branch);
-		gst_object_unref(branch->media);
-		branch->media = NULL;
-	}
+	GstRTSPMedia *media_to_unprepare = branch->media;
+	branch->media = NULL;
 
 	if (!branch->is_pipeline) {
 		if (branch->factory) {
@@ -1000,6 +1104,7 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 			if (branch->server_entry && branch->server_entry->mounts && branch->mount_point) {
 				gst_rtsp_mount_points_remove_factory(branch->server_entry->mounts, branch->mount_point);
 			}
+			HUB_RTSP_MEDIA_FACTORY(branch->factory)->hub = NULL;
 			gst_object_unref(branch->factory);
 			branch->factory = NULL;
 		}
@@ -1011,22 +1116,36 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 
 	g_mutex_unlock(&branch->lock);
 
-	if (pipe_to_stop) {
-		gst_element_set_state(pipe_to_stop, GST_STATE_NULL);
+	if (media_to_unprepare) {
+		g_signal_handlers_disconnect_by_data(media_to_unprepare, branch);
+		gst_rtsp_media_unprepare(media_to_unprepare);
+		gst_object_unref(media_to_unprepare);
 	}
+
+	if (gate_probe_id && tcp_in_q_to_unref) {
+		GstPad *pad = gst_element_get_static_pad(tcp_in_q_to_unref, "sink");
+		if (pad) {
+			gst_pad_remove_probe(pad, gate_probe_id);
+			gst_object_unref(pad);
+		}
+	}
+
 	if (tcp_sink_to_unref) {
 		g_signal_handlers_disconnect_by_data(tcp_sink_to_unref, branch);
 		gst_object_unref(tcp_sink_to_unref);
 	}
-	if (appsrc_to_unref) {
-		gst_object_unref(appsrc_to_unref);
-	}
-	if (pipe_to_stop) {
-		gst_object_unref(pipe_to_stop);
+
+	if (master_branch && pipeline) {
+		gst_master_pipeline_detach_branch(pipeline, master_branch);
 	}
 
-	if (sub_to_unsub && pipeline) {
-		gst_master_pipeline_unsubscribe(pipeline, sub_to_unsub);
+	if (tcp_in_q_to_unref) {
+		gst_object_unref(tcp_in_q_to_unref);
+	}
+
+	if (pipe_to_stop) {
+		gst_element_set_state(pipe_to_stop, GST_STATE_NULL);
+		gst_object_unref(pipe_to_stop);
 	}
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Stopped and destroyed branch '%s'",

@@ -139,7 +139,8 @@ struct gstreamer_webrtc {
 	char *stun_server;
 	char *turn_server;
 	gst_master_pipeline_t *master_pipe;
-	gst_pipeline_subscriber_t *sub;
+	gst_master_branch_t *master_branch;
+	bool owns_pipeline;
 	bool active;
 	bool is_h265;
 
@@ -189,31 +190,6 @@ static void gstreamer_webrtc_closure_unref(gpointer data, GClosure *closure)
 {
 	UNUSED_PARAMETER(closure);
 	gstreamer_webrtc_unref(data);
-}
-
-static void webrtc_frame_cb(GstBuffer *buf, bool is_keyframe, gpointer user_data)
-{
-	struct gstreamer_webrtc *webrtc = (struct gstreamer_webrtc *)user_data;
-	if (!webrtc || !buf)
-		return;
-
-	g_mutex_lock(&webrtc->sessions_lock);
-	if (!webrtc->active || !webrtc->appsrc || g_hash_table_size(webrtc->sessions) == 0) {
-		g_mutex_unlock(&webrtc->sessions_lock);
-		return;
-	}
-
-	GstBuffer *out_buf = gst_buffer_copy(buf);
-	GST_BUFFER_PTS(out_buf) = GST_CLOCK_TIME_NONE;
-	GST_BUFFER_DTS(out_buf) = GST_CLOCK_TIME_NONE;
-	GstElement *appsrc = gst_object_ref(webrtc->appsrc);
-	g_mutex_unlock(&webrtc->sessions_lock);
-
-	GstFlowReturn ret = gst_app_src_push_buffer(GST_APP_SRC(appsrc), out_buf);
-	if (ret != GST_FLOW_OK && ret != GST_FLOW_FLUSHING) {
-		// Non-fatal flow status
-	}
-	gst_object_unref(appsrc);
 }
 
 #ifndef SOUP_CHECK_VERSION
@@ -652,7 +628,7 @@ static void remove_session_locked(struct gstreamer_webrtc *webrtc, struct whep_s
 static gboolean idle_teardown(gpointer user_data)
 {
 	struct idle_teardown *ctx = user_data;
-	gst_pipeline_subscriber_t *sub_to_unsub = NULL;
+	gst_master_branch_t *branch_to_detach = NULL;
 	gst_master_pipeline_t *master_pipe = NULL;
 	guint remaining = 0;
 
@@ -663,18 +639,18 @@ static gboolean idle_teardown(gpointer user_data)
 		remaining = g_hash_table_size(ctx->webrtc->sessions);
 		blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC viewer '%s' disconnected (remaining=%u)",
 			ctx->id, remaining);
-		if (remaining == 0 && ctx->webrtc->sub && ctx->webrtc->master_pipe) {
-			sub_to_unsub = ctx->webrtc->sub;
-			ctx->webrtc->sub = NULL;
+		if (remaining == 0 && ctx->webrtc->master_branch && ctx->webrtc->master_pipe) {
+			branch_to_detach = ctx->webrtc->master_branch;
+			ctx->webrtc->master_branch = NULL;
 			master_pipe = ctx->webrtc->master_pipe;
 		}
 	}
 	g_mutex_unlock(&ctx->webrtc->sessions_lock);
 
-	if (sub_to_unsub && master_pipe) {
-		blog(LOG_INFO, "[obs-gstreamer-webrtc] All WebRTC viewers disconnected: unsubscribing '%s' from master pipeline",
+	if (branch_to_detach && master_pipe) {
+		blog(LOG_INFO, "[obs-gstreamer-webrtc] All WebRTC viewers disconnected: detaching '%s' from master hub_tee",
 			ctx->webrtc->name ? ctx->webrtc->name : "WebRTC");
-		gst_master_pipeline_unsubscribe(master_pipe, sub_to_unsub);
+		gst_master_pipeline_detach_branch(master_pipe, branch_to_detach);
 	}
 
 	return G_SOURCE_REMOVE;
@@ -1439,20 +1415,26 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 	}
 	gst_object_unref(queue_sink);
 	blog(LOG_INFO, "[obs-gstreamer] WHEP POST %s: RTP branch linked before offer", session->id);
-	if (!gst_element_sync_state_with_parent(session->queue) ||
-	    !gst_element_sync_state_with_parent(session->webrtcbin)) {
-		blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: failed to sync viewer branch -> 500");
-		gst_webrtc_session_description_free(offer);
-		discard_unregistered_session(webrtc, session);
-		soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
-		return;
+	g_mutex_lock(&webrtc->sessions_lock);
+	bool branch_live = webrtc->owns_pipeline || (webrtc->master_branch != NULL);
+	g_mutex_unlock(&webrtc->sessions_lock);
+
+	if (branch_live) {
+		if (!gst_element_sync_state_with_parent(session->queue) ||
+		    !gst_element_sync_state_with_parent(session->webrtcbin)) {
+			blog(LOG_ERROR, "[obs-gstreamer] WHEP POST: failed to sync viewer branch -> 500");
+			gst_webrtc_session_description_free(offer);
+			discard_unregistered_session(webrtc, session);
+			soup_server_message_set_status(msg, SOUP_STATUS_INTERNAL_SERVER_ERROR, NULL);
+			return;
+		}
+		blog(LOG_INFO, "[obs-gstreamer] WHEP POST %s: branch synced before remote offer", session->id);
 	}
-	blog(LOG_INFO, "[obs-gstreamer] WHEP POST %s: branch synced before remote offer", session->id);
 
 	g_mutex_lock(&webrtc->sessions_lock);
 	g_hash_table_insert(webrtc->sessions, g_strdup(session->id), session);
 	guint new_count = g_hash_table_size(webrtc->sessions);
-	bool need_subscribe = (webrtc->master_pipe != NULL && webrtc->sub == NULL && webrtc->active);
+	bool need_attach = (webrtc->master_pipe != NULL && webrtc->master_branch == NULL && webrtc->active);
 	gst_master_pipeline_t *master_pipe = webrtc->master_pipe;
 	g_mutex_unlock(&webrtc->sessions_lock);
 
@@ -1460,19 +1442,19 @@ static void whep_post(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg)
 		G_CALLBACK(webrtcbin_connection_state_changed), gstreamer_webrtc_ref(webrtc),
 		gstreamer_webrtc_closure_unref, 0);
 
-	if (need_subscribe && master_pipe) {
-		blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC viewer '%s' connected (viewers=%u): subscribing '%s' to master pipeline",
+	if (need_attach && master_pipe) {
+		blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC viewer '%s' connected (viewers=%u): attaching '%s' directly to master hub_tee",
 			session->id, new_count, webrtc->name ? webrtc->name : "WebRTC");
-		gst_pipeline_subscriber_t *new_sub = gst_master_pipeline_subscribe(
-			master_pipe, webrtc_frame_cb, webrtc, webrtc->name ? webrtc->name : "WebRTC");
+		gst_master_branch_t *new_branch = gst_master_pipeline_attach_branch(
+			master_pipe, webrtc->pipe, webrtc->name ? webrtc->name : "WebRTC", true);
 		g_mutex_lock(&webrtc->sessions_lock);
-		if (!webrtc->active || g_hash_table_size(webrtc->sessions) == 0 || webrtc->sub != NULL) {
+		if (!webrtc->active || g_hash_table_size(webrtc->sessions) == 0 || webrtc->master_branch != NULL) {
 			g_mutex_unlock(&webrtc->sessions_lock);
-			if (new_sub) {
-				gst_master_pipeline_unsubscribe(master_pipe, new_sub);
+			if (new_branch) {
+				gst_master_pipeline_detach_branch(master_pipe, new_branch);
 			}
 		} else {
-			webrtc->sub = new_sub;
+			webrtc->master_branch = new_branch;
 			g_mutex_unlock(&webrtc->sessions_lock);
 		}
 	} else if (master_pipe) {
@@ -1540,7 +1522,7 @@ static void whep_delete(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg,
 	while (*id == '/')
 		id++;
 
-	gst_pipeline_subscriber_t *sub_to_unsub = NULL;
+	gst_master_branch_t *branch_to_detach = NULL;
 	gst_master_pipeline_t *master_pipe = NULL;
 
 	g_mutex_lock(&webrtc->sessions_lock);
@@ -1555,17 +1537,17 @@ static void whep_delete(struct gstreamer_webrtc *webrtc, SoupServerMessage *msg,
 	guint remaining = g_hash_table_size(webrtc->sessions);
 	blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC viewer '%s' disconnected (remaining=%u)",
 		id, remaining);
-	if (remaining == 0 && webrtc->sub && webrtc->master_pipe) {
-		sub_to_unsub = webrtc->sub;
-		webrtc->sub = NULL;
+	if (remaining == 0 && webrtc->master_branch && webrtc->master_pipe) {
+		branch_to_detach = webrtc->master_branch;
+		webrtc->master_branch = NULL;
 		master_pipe = webrtc->master_pipe;
 	}
 	g_mutex_unlock(&webrtc->sessions_lock);
 
-	if (sub_to_unsub && master_pipe) {
-		blog(LOG_INFO, "[obs-gstreamer-webrtc] All WebRTC viewers disconnected: unsubscribing '%s' from master pipeline",
+	if (branch_to_detach && master_pipe) {
+		blog(LOG_INFO, "[obs-gstreamer-webrtc] All WebRTC viewers disconnected: detaching '%s' from master hub_tee",
 			webrtc->name ? webrtc->name : "WebRTC");
-		gst_master_pipeline_unsubscribe(master_pipe, sub_to_unsub);
+		gst_master_pipeline_detach_branch(master_pipe, branch_to_detach);
 	}
 
 	SoupMessageHeaders *headers = soup_server_message_get_response_headers(msg);
@@ -1755,7 +1737,8 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 	webrtc->stun_server = (stun_server && stun_server[0]) ? g_strdup(stun_server) : NULL;
 	webrtc->turn_server = (turn_server && turn_server[0]) ? g_strdup(turn_server) : NULL;
 	webrtc->master_pipe = master_pipe;
-	webrtc->sub = NULL;
+	webrtc->master_branch = NULL;
+	webrtc->owns_pipeline = false;
 	webrtc->active = true;
 	webrtc->sessions = g_hash_table_new(g_str_hash, g_str_equal);
 	g_mutex_init(&webrtc->sessions_lock);
@@ -1778,37 +1761,33 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 
 	gchar *launch = webrtc->is_h265
 		? g_strdup(
-			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=true max-buffers=2 leaky-type=downstream "
-			"caps=\"video/x-h265, stream-format=byte-stream, alignment=au\" "
+			"queue name=webrtc_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 "
+			"! video/x-h265, stream-format=byte-stream, alignment=au "
 			"! h265parse config-interval=-1 "
 			"! rtph265pay name=pay0 config-interval=-1 mtu=1200 aggregate-mode=zero-latency "
 			"! tee name=t "
-			"t. ! queue leaky=downstream max-size-buffers=512 ! fakesink sync=false")
+			"t. ! queue leaky=downstream max-size-buffers=512 ! fakesink sync=false async=false")
 		: g_strdup(
-			"appsrc name=appsrc_video is-live=true format=GST_FORMAT_TIME do-timestamp=true max-buffers=2 leaky-type=downstream "
-			"caps=\"video/x-h264, stream-format=byte-stream, alignment=au\" "
+			"queue name=webrtc_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 "
+			"! video/x-h264, stream-format=byte-stream, alignment=au "
 			"! h264parse config-interval=-1 "
 			"! rtph264pay name=pay0 config-interval=-1 mtu=1200 aggregate-mode=zero-latency "
 			"! tee name=t "
-			"t. ! queue leaky=downstream max-size-buffers=512 ! fakesink sync=false");
+			"t. ! queue leaky=downstream max-size-buffers=512 ! fakesink sync=false async=false");
 
 	GError *err = NULL;
-	webrtc->pipe = gstreamer_parse_launch_checked(launch, &err);
+	webrtc->pipe = gst_parse_bin_from_description(launch, TRUE, &err);
 	g_free(launch);
 	if (err || !webrtc->pipe) {
-		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to create WebRTC pipeline for '%s': %s",
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to create WebRTC branch bin for '%s': %s",
 			webrtc->name, err ? err->message : "unknown error");
 		if (err)
 			g_error_free(err);
 		gstreamer_webrtc_destroy(webrtc);
 		return NULL;
 	}
+	gst_object_ref_sink(webrtc->pipe);
 
-	webrtc->appsrc = gst_bin_get_by_name(GST_BIN(webrtc->pipe), "appsrc_video");
-	if (webrtc->appsrc) {
-		gst_app_src_set_stream_type(GST_APP_SRC(webrtc->appsrc), GST_APP_STREAM_TYPE_STREAM);
-		gst_app_src_set_latency(GST_APP_SRC(webrtc->appsrc), 0, 0);
-	}
 	webrtc->tee = gst_bin_get_by_name(GST_BIN(webrtc->pipe), "t");
 	webrtc->pay0 = gst_bin_get_by_name(GST_BIN(webrtc->pipe), "pay0");
 	webrtc->pay_counter.label = "payloader";
@@ -1823,13 +1802,6 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 
 	webrtc->loop_context = g_main_context_new();
 	webrtc->loop = g_main_loop_new(webrtc->loop_context, FALSE);
-
-	GstBus *bus = gst_element_get_bus(webrtc->pipe);
-	GSource *bus_source = gst_bus_create_watch(bus);
-	g_source_set_callback(bus_source, (GSourceFunc)bus_callback, webrtc, NULL);
-	webrtc->bus_watch_id = g_source_attach(bus_source, webrtc->loop_context);
-	g_source_unref(bus_source);
-	gst_object_unref(bus);
 
 	g_main_context_push_thread_default(webrtc->loop_context);
 #if !SOUP_CHECK_VERSION(3, 0, 0)
@@ -1860,13 +1832,7 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 
 	webrtc->loop_thread = g_thread_new("obs_gst_webrtc_loop", webrtc_loop_thread_func, webrtc);
 
-	if (gst_element_set_state(webrtc->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to start WebRTC pipeline for '%s'", webrtc->name);
-		gstreamer_webrtc_destroy(webrtc);
-		return NULL;
-	}
-
-	blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC branch started: http://0.0.0.0:%s/ (name='%s', waiting for viewer connection)",
+	blog(LOG_INFO, "[obs-gstreamer-webrtc] WebRTC branch ready on http://0.0.0.0:%s/ (name='%s', single pipeline hub_tee, waiting for viewer connection)",
 		port, webrtc->name);
 	return webrtc;
 }
@@ -1898,6 +1864,7 @@ struct gstreamer_webrtc *gstreamer_webrtc_create(obs_output_t *output, obs_data_
 	const char *turn = settings ? obs_data_get_string(settings, "webrtc_turn_server") : NULL;
 	webrtc->turn_server = (turn && turn[0]) ? g_strdup(turn) : NULL;
 	webrtc->active = true;
+	webrtc->owns_pipeline = true;
 	webrtc->sessions = g_hash_table_new(g_str_hash, g_str_equal);
 	g_mutex_init(&webrtc->sessions_lock);
 	g_mutex_init(&webrtc->source_lock);
@@ -2019,14 +1986,14 @@ void gstreamer_webrtc_destroy(struct gstreamer_webrtc *webrtc)
 	}
 	webrtc->destroy_started = true;
 	webrtc->active = false;
-	gst_pipeline_subscriber_t *sub_to_unsub = webrtc->sub;
-	webrtc->sub = NULL;
+	gst_master_branch_t *branch_to_detach = webrtc->master_branch;
+	webrtc->master_branch = NULL;
 	gst_master_pipeline_t *master_pipe = webrtc->master_pipe;
 	webrtc->master_pipe = NULL;
 	g_mutex_unlock(&webrtc->sessions_lock);
 
-	if (sub_to_unsub && master_pipe) {
-		gst_master_pipeline_unsubscribe(master_pipe, sub_to_unsub);
+	if (branch_to_detach && master_pipe) {
+		gst_master_pipeline_detach_branch(master_pipe, branch_to_detach);
 	}
 
 	if (webrtc->bus_watch_id) {
@@ -2069,7 +2036,8 @@ void gstreamer_webrtc_destroy(struct gstreamer_webrtc *webrtc)
 		g_main_context_unref(loop_context);
 
 	if (webrtc->pipe) {
-		gst_element_set_state(webrtc->pipe, GST_STATE_NULL);
+		if (webrtc->owns_pipeline)
+			gst_element_set_state(webrtc->pipe, GST_STATE_NULL);
 		g_clear_object(&webrtc->pipe);
 	}
 

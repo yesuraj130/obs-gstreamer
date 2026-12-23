@@ -35,17 +35,21 @@ extern "C" {
 #endif
 
 typedef struct gst_master_pipeline gst_master_pipeline_t;
-typedef struct gst_pipeline_subscriber gst_pipeline_subscriber_t;
+typedef struct gst_master_branch gst_master_branch_t;
 
-typedef void (*gst_master_frame_cb)(GstBuffer *buf, bool is_keyframe, gpointer user_data);
 typedef void (*gst_master_state_cb)(bool active, gpointer user_data);
 
-struct gst_pipeline_subscriber
+struct gst_master_branch
 {
-	gst_master_frame_cb cb;
-	gpointer user_data;
+	gst_master_pipeline_t *hub;
+	GstElement *bin;
+	GstPad *tee_pad;
+	GstPad *sink_pad;
+	gulong keyframe_probe_id;
+	volatile gint waiting_for_keyframe;
+	volatile gint active;
 	char *name;
-	bool waiting_for_keyframe;
+	bool detaching;
 };
 
 #if HAVE_GST_D3D11
@@ -79,7 +83,8 @@ struct gst_master_pipeline
 
 	GstElement *pipe;
 	GstElement *appsrc;
-	GstElement *appsink;
+	GstElement *tee;
+	GstClock *clock;
 	gs_stagesurf_t *stagesurf;
 	bool gpu_input;
 	char *selected_encoder;
@@ -88,6 +93,13 @@ struct gst_master_pipeline
 	GstVideoFormat requested_raw_format;
 	GstVideoInfo raw_video_info;
 	gchar *colorimetry_str;
+
+	/* Monotonic timestamp alignment from OBS frame timestamps to hub->pipe running time */
+	GMutex pts_mutex;
+	bool has_first_pts;
+	uint64_t first_obs_pts;
+	uint64_t gst_base_running_time;
+	uint64_t last_pts;
 
 #if HAVE_GST_D3D11
 	GstD3D11Device *d3d11_device;
@@ -109,13 +121,12 @@ struct gst_master_pipeline
 	volatile gint pipeline_failed;
 	uint64_t texture_push_count;
 	uint64_t texture_drop_count;
-	uint64_t encoded_sample_count;
 	gpointer cpu_frame_slot;
 	gpointer cpu_frame_cache;
 	uint64_t cpu_frame_drop_count;
 
-	GPtrArray *subscribers;
-	GMutex subscriber_mutex;
+	GPtrArray *branches;
+	GMutex branch_mutex;
 
 	gst_master_state_cb state_cb;
 	gpointer state_user_data;
@@ -128,15 +139,20 @@ const char *gst_master_pipeline_select_encoder(const char *requested_encoder, co
 gst_master_pipeline_t *gst_master_pipeline_create(const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t width, uint32_t height, uint32_t fps_num, uint32_t fps_den, bool gpu_input, gst_master_state_cb state_cb, gpointer user_data);
 gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t width, uint32_t height, uint32_t fps_num, uint32_t fps_den, bool gpu_input, GstVideoFormat raw_format, gst_master_state_cb state_cb, gpointer user_data);
 const char *gst_master_pipeline_get_codec(gst_master_pipeline_t *hub);
+GstElement *gst_master_pipeline_get_pipe(gst_master_pipeline_t *hub);
+GstElement *gst_master_pipeline_get_tee(gst_master_pipeline_t *hub);
+GstClock *gst_master_pipeline_get_clock(gst_master_pipeline_t *hub);
 void gst_master_pipeline_destroy(gst_master_pipeline_t *hub);
 
 /* Frame push methods */
 void gst_master_pipeline_push_texture(gst_master_pipeline_t *hub, void *gpu_handle, uint64_t pts);
 void gst_master_pipeline_push_raw_video(gst_master_pipeline_t *hub, struct video_data *frame);
 
-/* Pub-sub distribution */
-gst_pipeline_subscriber_t *gst_master_pipeline_subscribe(gst_master_pipeline_t *hub, gst_master_frame_cb cb, gpointer user_data, const char *name);
-void gst_master_pipeline_unsubscribe(gst_master_pipeline_t *hub, gst_pipeline_subscriber_t *sub);
+/* Unified single-pipeline tee branch attachment */
+gst_master_branch_t *gst_master_pipeline_attach_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe);
+gst_master_branch_t *gst_master_pipeline_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe);
+void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch);
+void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active);
 void gst_master_pipeline_request_keyframe(gst_master_pipeline_t *hub);
 
 #ifdef __cplusplus

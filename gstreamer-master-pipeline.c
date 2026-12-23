@@ -8,7 +8,6 @@
 #include <util/platform.h>
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
-#include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -917,7 +916,9 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"d3d11convert ! video/x-raw(memory:D3D11Memory), format=NV12 ! "
 				"%s ! %s ! "
 				"%s, stream-format=byte-stream, alignment=au ! "
-				"appsink name=hub_appsink sync=false drop=false max-buffers=4",
+				"tee name=hub_tee allow-not-linked=true "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height,
 				gst_video_format_to_string(hub->appsrc_format),
 				hub->fps_num, hub->fps_den,
@@ -941,7 +942,9 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"glcolorconvert ! video/x-raw(memory:GLMemory), format=NV12, texture-target=2D, colorimetry=%s ! "
 				"%s ! %s ! "
 				"%s, stream-format=byte-stream, alignment=au ! "
-				"appsink name=hub_appsink sync=false drop=false max-buffers=4",
+				"tee name=hub_tee allow-not-linked=true "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height, hub->fps_num, hub->fps_den, hub->colorimetry_str,
 				hub->colorimetry_str, enc_str, parse_elem, caps_elem);
 			g_free(enc_str);
@@ -959,7 +962,9 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"max-buffers=1 leaky-type=downstream "
 				"caps=\"video/x-raw, width=%u, height=%u, format=NV12, framerate=%u/%u, colorimetry=%s\" ! "
 				"%s ! %s ! %s, stream-format=byte-stream, alignment=au ! "
-				"appsink name=hub_appsink sync=false drop=false max-buffers=4",
+				"tee name=hub_tee allow-not-linked=true "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height, hub->fps_num, hub->fps_den, hub->colorimetry_str,
 				enc_str, parse_elem, caps_elem);
 		}
@@ -971,7 +976,9 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"caps=\"video/x-raw, width=%u, height=%u, format=%s, framerate=%u/%u, colorimetry=%s\" ! "
 				"videoconvert ! video/x-raw, format=NV12, colorimetry=%s ! "
 				"%s ! %s ! %s, stream-format=byte-stream, alignment=au ! "
-				"appsink name=hub_appsink sync=false drop=false max-buffers=4",
+				"tee name=hub_tee allow-not-linked=true "
+				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+				"fakesink name=hub_keepalive_sink sync=false async=false",
 				hub->width, hub->height, gst_video_format_to_string(hub->appsrc_format),
 				hub->fps_num, hub->fps_den, hub->colorimetry_str, hub->colorimetry_str,
 				enc_str, parse_elem, caps_elem);
@@ -1002,6 +1009,10 @@ launch_pipeline:
 
 	if (pipe)
 	{
+		if (hub->clock)
+		{
+			gst_pipeline_use_clock(GST_PIPELINE(pipe), hub->clock);
+		}
 		GstBus *bus = gst_element_get_bus(pipe);
 		if (bus)
 		{
@@ -1046,54 +1057,77 @@ launch_pipeline:
 	return pipe;
 }
 
-static GstFlowReturn video_new_sample_cb(GstAppSink *sink, gpointer user_data)
+static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t raw_obs_pts, uint64_t duration)
 {
-	gst_master_pipeline_t *hub = (gst_master_pipeline_t *)user_data;
-	if (!hub) return GST_FLOW_OK;
+	if (!hub)
+		return 0;
 
-	GstSample *sample = gst_app_sink_pull_sample(sink);
-	if (!sample) return GST_FLOW_OK;
+	GstClockTime running = hub->pipe
+		? gst_element_get_current_running_time(hub->pipe)
+		: GST_CLOCK_TIME_NONE;
+	if (!GST_CLOCK_TIME_IS_VALID(running))
+		running = 0;
 
-	GstBuffer *buf = gst_sample_get_buffer(sample);
-	if (!buf)
+	g_mutex_lock(&hub->pts_mutex);
+	uint64_t out_pts = 0;
+
+	if (!hub->has_first_pts)
 	{
-		gst_sample_unref(sample);
-		return GST_FLOW_OK;
+		hub->has_first_pts = true;
+		hub->first_obs_pts = raw_obs_pts;
+		hub->gst_base_running_time = running;
+		out_pts = running;
 	}
-
-	const bool is_keyframe = !GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_DELTA_UNIT);
-	uint64_t sample_number = ++hub->encoded_sample_count;
-	if (sample_number == 1 || sample_number % 300 == 0)
+	else if (raw_obs_pts > 0 && raw_obs_pts >= hub->first_obs_pts)
 	{
-		blog(LOG_INFO, "[obs-gstreamer-master] Encoded sample #%" PRIu64 ": %" G_GSIZE_FORMAT
-			" bytes, keyframe=%s (gpu_input=%s, stagesurf=%s)",
-			sample_number, gst_buffer_get_size(buf), is_keyframe ? "yes" : "no",
-			hub->gpu_input ? "yes" : "no",
-			hub->stagesurf ? "allocated" : "NONE");
-	}
-
-	g_mutex_lock(&hub->subscriber_mutex);
-	GPtrArray *subs = hub->subscribers;
-	if (subs)
-	{
-		for (guint i = 0; i < subs->len; i++)
+		out_pts = hub->gst_base_running_time + (raw_obs_pts - hub->first_obs_pts);
+		if (out_pts < hub->last_pts)
 		{
-			gst_pipeline_subscriber_t *sub = g_ptr_array_index(subs, i);
-			if (!sub || !sub->cb) continue;
-			if (sub->waiting_for_keyframe)
-			{
-				if (!is_keyframe) continue;
-				sub->waiting_for_keyframe = false;
-				blog(LOG_INFO, "[obs-gstreamer-master] Subscriber '%s' received its first keyframe",
-					sub->name ? sub->name : "Subscriber");
-			}
-			sub->cb(buf, is_keyframe, sub->user_data);
+			/* Re-anchor monotonically if OBS timestamp jumped backwards */
+			out_pts = (running > hub->last_pts) ? running : (hub->last_pts + duration);
+			hub->first_obs_pts = raw_obs_pts;
+			hub->gst_base_running_time = out_pts;
 		}
 	}
-	g_mutex_unlock(&hub->subscriber_mutex);
+	else
+	{
+		/* Missing or reset OBS timestamp: stay monotonic on the master clock */
+		out_pts = (running > hub->last_pts) ? running : (hub->last_pts + duration);
+		if (raw_obs_pts > 0)
+		{
+			hub->first_obs_pts = raw_obs_pts;
+			hub->gst_base_running_time = out_pts;
+		}
+	}
 
-	gst_sample_unref(sample);
-	return GST_FLOW_OK;
+	hub->last_pts = out_pts;
+	g_mutex_unlock(&hub->pts_mutex);
+	return out_pts;
+}
+
+static GstPadProbeReturn branch_keyframe_gate_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+	UNUSED_PARAMETER(pad);
+	gst_master_branch_t *branch = (gst_master_branch_t *)user_data;
+	if (!branch)
+		return GST_PAD_PROBE_OK;
+
+	if (!g_atomic_int_get(&branch->waiting_for_keyframe))
+		return GST_PAD_PROBE_OK;
+
+	GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+	if (!buf)
+		return GST_PAD_PROBE_OK;
+
+	if (GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_DELTA_UNIT))
+		return GST_PAD_PROBE_DROP;
+
+	if (g_atomic_int_compare_and_exchange(&branch->waiting_for_keyframe, 1, 0))
+	{
+		blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' received its first keyframe on hub_tee",
+			branch->name ? branch->name : "branch");
+	}
+	return GST_PAD_PROBE_OK;
 }
 
 #if HAVE_GST_D3D11
@@ -1318,8 +1352,9 @@ static bool push_d3d11_texture(gst_master_pipeline_t *hub, gs_texture_t *texture
 	}
 
 	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
-	GST_BUFFER_PTS(buffer) = pts;
-	GST_BUFFER_DTS(buffer) = pts;
+	GstClockTime buf_pts = compute_pipeline_pts(hub, pts, duration);
+	GST_BUFFER_PTS(buffer) = buf_pts;
+	GST_BUFFER_DTS(buffer) = buf_pts;
 	GST_BUFFER_DURATION(buffer) = duration;
 	hub->frame_index++;
 
@@ -1559,8 +1594,9 @@ static bool push_gl_texture(gst_master_pipeline_t *hub, gs_texture_t *texture, u
 	gst_gl_sync_meta_set_sync_point(sync_meta, hub->gl_context);
 
 	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
-	GST_BUFFER_PTS(buffer) = pts;
-	GST_BUFFER_DTS(buffer) = pts;
+	GstClockTime buf_pts = compute_pipeline_pts(hub, pts, duration);
+	GST_BUFFER_PTS(buffer) = buf_pts;
+	GST_BUFFER_DTS(buffer) = buf_pts;
 	GST_BUFFER_DURATION(buffer) = duration;
 	hub->frame_index++;
 
@@ -1714,8 +1750,9 @@ void gst_master_pipeline_push_texture(gst_master_pipeline_t *hub, void *gpu_hand
 	}
 
 	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
-	GST_BUFFER_PTS(rgba_buf) = pts > 0 ? pts : hub->frame_index * duration;
-	GST_BUFFER_DTS(rgba_buf) = GST_BUFFER_PTS(rgba_buf);
+	GstClockTime buf_pts = compute_pipeline_pts(hub, pts, duration);
+	GST_BUFFER_PTS(rgba_buf) = buf_pts;
+	GST_BUFFER_DTS(rgba_buf) = buf_pts;
 	GST_BUFFER_DURATION(rgba_buf) = duration;
 	hub->frame_index++;
 
@@ -1772,8 +1809,9 @@ void gst_master_pipeline_push_raw_video(gst_master_pipeline_t *hub, struct video
 	}
 
 	uint64_t duration = gst_util_uint64_scale_int(GST_SECOND, hub->fps_den, hub->fps_num);
-	GST_BUFFER_PTS(buf) = frame->timestamp;
-	GST_BUFFER_DTS(buf) = frame->timestamp;
+	GstClockTime buf_pts = compute_pipeline_pts(hub, frame->timestamp, duration);
+	GST_BUFFER_PTS(buf) = buf_pts;
+	GST_BUFFER_DTS(buf) = buf_pts;
 	GST_BUFFER_DURATION(buf) = duration;
 	hub->frame_index++;
 
@@ -1808,14 +1846,17 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 	{
 		g_atomic_int_set(&hub->pipeline_failed, 0);
 		hub->texture_drop_count = 0;
+		g_mutex_lock(&hub->pts_mutex);
+		hub->has_first_pts = false;
+		hub->first_obs_pts = 0;
+		hub->gst_base_running_time = 0;
+		hub->last_pts = 0;
+		g_mutex_unlock(&hub->pts_mutex);
+
 		blog(LOG_INFO, "[obs-gstreamer-master] First destination active! Starting master encoder.");
 		if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
 
-		if (hub->appsink)
-		{
-			GstEvent *event = gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0);
-			gst_element_send_event(hub->appsink, event);
-		}
+		gst_master_pipeline_request_keyframe(hub);
 
 		g_mutex_lock(&hub->state_mutex);
 		gst_master_state_cb cb = hub->state_cb;
@@ -1828,6 +1869,10 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 		blog(LOG_INFO, "[obs-gstreamer-master] All destinations inactive. Pausing encoder pipeline (0%% CPU/GPU).");
 		if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
 
+		g_mutex_lock(&hub->pts_mutex);
+		hub->has_first_pts = false;
+		g_mutex_unlock(&hub->pts_mutex);
+
 		g_mutex_lock(&hub->state_mutex);
 		gst_master_state_cb cb = hub->state_cb;
 		gpointer ud = hub->state_user_data;
@@ -1836,78 +1881,306 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 	}
 }
 
-gst_pipeline_subscriber_t *gst_master_pipeline_subscribe(gst_master_pipeline_t *hub, gst_master_frame_cb cb, gpointer user_data, const char *name)
+struct branch_unlink_sync
 {
-	if (!hub) return NULL;
+	volatile gint refcount;
+	GMutex lock;
+	GCond cond;
+	bool done;
+	GstPad *tee_pad;
+	GstPad *sink_pad;
+};
 
-	gst_pipeline_subscriber_t *sub = bzalloc(sizeof(gst_pipeline_subscriber_t));
-	sub->cb = cb;
-	sub->user_data = user_data;
-	sub->name = bstrdup(name ? name : "Subscriber");
-	sub->waiting_for_keyframe = true;
-
-	g_mutex_lock(&hub->subscriber_mutex);
-
-	GPtrArray *subs = hub->subscribers;
-	if (!subs)
+static void branch_unlink_sync_unref(gpointer data)
+{
+	struct branch_unlink_sync *sync = (struct branch_unlink_sync *)data;
+	if (!sync) return;
+	if (g_atomic_int_dec_and_test(&sync->refcount))
 	{
-		subs = g_ptr_array_new();
-		hub->subscribers = subs;
+		if (sync->tee_pad) gst_object_unref(sync->tee_pad);
+		if (sync->sink_pad) gst_object_unref(sync->sink_pad);
+		g_cond_clear(&sync->cond);
+		g_mutex_clear(&sync->lock);
+		g_free(sync);
 	}
-	g_ptr_array_add(subs, sub);
-
-	g_mutex_unlock(&hub->subscriber_mutex);
-
-	blog(LOG_INFO, "[obs-gstreamer-master] Subscriber '%s' connected", sub->name);
-	update_active_destinations(hub, 1);
-
-	/* Request immediate IDR keyframe so the new subscriber receives video immediately */
-	if (hub->appsink)
-	{
-		GstEvent *event = gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0);
-		gst_element_send_event(hub->appsink, event);
-	}
-
-	return sub;
 }
 
-void gst_master_pipeline_unsubscribe(gst_master_pipeline_t *hub, gst_pipeline_subscriber_t *sub)
+static GstPadProbeReturn branch_unlink_idle_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
 {
-	if (!hub || !sub) return;
+	UNUSED_PARAMETER(pad);
+	UNUSED_PARAMETER(info);
+	struct branch_unlink_sync *sync = (struct branch_unlink_sync *)user_data;
+	if (!sync) return GST_PAD_PROBE_REMOVE;
 
-	g_mutex_lock(&hub->subscriber_mutex);
+	if (sync->tee_pad && sync->sink_pad && gst_pad_is_linked(sync->tee_pad))
+		gst_pad_unlink(sync->tee_pad, sync->sink_pad);
 
-	GPtrArray *subs = hub->subscribers;
-	bool removed = false;
-	if (subs)
+	g_mutex_lock(&sync->lock);
+	sync->done = true;
+	g_cond_signal(&sync->cond);
+	g_mutex_unlock(&sync->lock);
+
+	return GST_PAD_PROBE_REMOVE;
+}
+
+static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, bool already_in_pipe)
+{
+	if (!hub || !hub->pipe || !hub->tee || !branch_bin)
+		return NULL;
+
+	GstPad *sink_pad = gst_element_get_static_pad(branch_bin, "sink");
+	if (!sink_pad)
 	{
-		for (guint i = 0; i < subs->len; i++)
+		blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' has no static/ghost 'sink' pad for hub_tee",
+			name ? name : "branch");
+		return NULL;
+	}
+
+	gst_master_branch_t *branch = bzalloc(sizeof(gst_master_branch_t));
+	branch->hub = hub;
+	branch->bin = gst_object_ref(branch_bin);
+	branch->sink_pad = sink_pad;
+	branch->name = bstrdup(name ? name : "Branch");
+	g_atomic_int_set(&branch->waiting_for_keyframe, wait_for_keyframe ? 1 : 0);
+	g_atomic_int_set(&branch->active, 1);
+
+	g_mutex_lock(&hub->branch_mutex);
+
+	if (!already_in_pipe && !gst_bin_add(GST_BIN(hub->pipe), branch_bin))
+	{
+		g_mutex_unlock(&hub->branch_mutex);
+		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to add branch '%s' into master pipeline", branch->name);
+		gst_object_unref(branch->sink_pad);
+		gst_object_unref(branch->bin);
+		bfree(branch->name);
+		bfree(branch);
+		return NULL;
+	}
+
+	branch->tee_pad = gst_element_request_pad_simple(hub->tee, "src_%u");
+	if (!branch->tee_pad)
+	{
+		if (!already_in_pipe)
+			gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+		g_mutex_unlock(&hub->branch_mutex);
+		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to request src pad from hub_tee for branch '%s'", branch->name);
+		gst_object_unref(branch->sink_pad);
+		gst_object_unref(branch->bin);
+		bfree(branch->name);
+		bfree(branch);
+		return NULL;
+	}
+
+	if (wait_for_keyframe)
+	{
+		branch->keyframe_probe_id = gst_pad_add_probe(
+			branch->sink_pad,
+			GST_PAD_PROBE_TYPE_BUFFER,
+			branch_keyframe_gate_probe,
+			branch,
+			NULL);
+	}
+
+	if (!gst_element_sync_state_with_parent(branch_bin))
+	{
+		blog(LOG_WARNING, "[obs-gstreamer-master] gst_element_sync_state_with_parent returned FALSE for branch '%s'", branch->name);
+	}
+
+	GstPadLinkReturn link_ret = gst_pad_link(branch->tee_pad, branch->sink_pad);
+	if (link_ret != GST_PAD_LINK_OK)
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to link hub_tee -> branch '%s': %s",
+			branch->name, gst_pad_link_get_name(link_ret));
+		if (branch->keyframe_probe_id)
 		{
-			if (g_ptr_array_index(subs, i) == sub)
+			gst_pad_remove_probe(branch->sink_pad, branch->keyframe_probe_id);
+			branch->keyframe_probe_id = 0;
+		}
+		gst_element_release_request_pad(hub->tee, branch->tee_pad);
+		gst_object_unref(branch->tee_pad);
+		if (!already_in_pipe)
+		{
+			gst_element_set_state(branch_bin, GST_STATE_NULL);
+			gst_bin_remove(GST_BIN(hub->pipe), branch_bin);
+		}
+		g_mutex_unlock(&hub->branch_mutex);
+		gst_object_unref(branch->sink_pad);
+		gst_object_unref(branch->bin);
+		bfree(branch->name);
+		bfree(branch);
+		return NULL;
+	}
+
+	if (!hub->branches)
+		hub->branches = g_ptr_array_new();
+	g_ptr_array_add(hub->branches, branch);
+
+	g_mutex_unlock(&hub->branch_mutex);
+
+	blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' attached directly to hub_tee (single pipeline, shared clock)",
+		branch->name);
+	update_active_destinations(hub, 1);
+	gst_master_pipeline_request_keyframe(hub);
+	return branch;
+}
+
+gst_master_branch_t *gst_master_pipeline_attach_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe)
+{
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, false);
+}
+
+gst_master_branch_t *gst_master_pipeline_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe)
+{
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, true);
+}
+
+static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool decrement_active)
+{
+	if (!hub || !branch) return;
+
+	g_mutex_lock(&hub->branch_mutex);
+	if (branch->detaching)
+	{
+		g_mutex_unlock(&hub->branch_mutex);
+		return;
+	}
+	branch->detaching = true;
+
+	bool removed = false;
+	if (hub->branches)
+	{
+		for (guint i = 0; i < hub->branches->len; i++)
+		{
+			if (g_ptr_array_index(hub->branches, i) == branch)
 			{
-				g_ptr_array_remove_index(subs, i);
+				g_ptr_array_remove_index(hub->branches, i);
 				removed = true;
 				break;
 			}
 		}
 	}
 
-	g_mutex_unlock(&hub->subscriber_mutex);
+	GstPad *tee_pad = branch->tee_pad;
+	branch->tee_pad = NULL;
+	GstPad *sink_pad = branch->sink_pad;
+	branch->sink_pad = NULL;
+	gulong probe_id = branch->keyframe_probe_id;
+	branch->keyframe_probe_id = 0;
+	GstElement *bin = branch->bin;
+	branch->bin = NULL;
+	g_mutex_unlock(&hub->branch_mutex);
 
-	blog(LOG_INFO, "[obs-gstreamer-master] Subscriber '%s' disconnected", sub->name ? sub->name : "Subscriber");
-	if (removed)
+	if (probe_id && sink_pad)
 	{
-		bfree(sub->name);
-		bfree(sub);
+		gst_pad_remove_probe(sink_pad, probe_id);
+	}
+
+	if (tee_pad && sink_pad)
+	{
+		GstState cur_state = GST_STATE_NULL;
+		if (hub->pipe)
+			gst_element_get_state(hub->pipe, &cur_state, NULL, 0);
+
+		if (cur_state >= GST_STATE_PAUSED)
+		{
+			struct branch_unlink_sync *sync = g_new0(struct branch_unlink_sync, 1);
+			g_atomic_int_set(&sync->refcount, 2);
+			g_mutex_init(&sync->lock);
+			g_cond_init(&sync->cond);
+			sync->tee_pad = gst_object_ref(tee_pad);
+			sync->sink_pad = gst_object_ref(sink_pad);
+
+			gulong unlink_probe_id = gst_pad_add_probe(
+				tee_pad,
+				GST_PAD_PROBE_TYPE_IDLE,
+				branch_unlink_idle_probe,
+				sync,
+				branch_unlink_sync_unref);
+
+			g_mutex_lock(&sync->lock);
+			gint64 deadline = g_get_monotonic_time() + 250 * G_TIME_SPAN_MILLISECOND;
+			while (!sync->done)
+			{
+				if (!g_cond_wait_until(&sync->cond, &sync->lock, deadline))
+					break;
+			}
+			bool was_done = sync->done;
+			g_mutex_unlock(&sync->lock);
+
+			if (!was_done)
+			{
+				if (unlink_probe_id)
+					gst_pad_remove_probe(tee_pad, unlink_probe_id);
+				if (gst_pad_is_linked(tee_pad))
+					gst_pad_unlink(tee_pad, sink_pad);
+			}
+
+			branch_unlink_sync_unref(sync);
+		}
+		else if (gst_pad_is_linked(tee_pad))
+		{
+			gst_pad_unlink(tee_pad, sink_pad);
+		}
+	}
+
+	if (tee_pad)
+	{
+		if (hub->tee)
+			gst_element_release_request_pad(hub->tee, tee_pad);
+		gst_object_unref(tee_pad);
+	}
+
+	if (bin)
+	{
+		gst_element_set_state(bin, GST_STATE_NULL);
+		if (hub->pipe && GST_OBJECT_PARENT(bin) == GST_OBJECT(hub->pipe))
+			gst_bin_remove(GST_BIN(hub->pipe), bin);
+		gst_object_unref(bin);
+	}
+
+	if (sink_pad)
+		gst_object_unref(sink_pad);
+
+	blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' detached from hub_tee",
+		branch->name ? branch->name : "branch");
+	bool was_active = g_atomic_int_compare_and_exchange(&branch->active, 1, 0);
+	bfree(branch->name);
+	bfree(branch);
+
+	if (removed && decrement_active && was_active)
 		update_active_destinations(hub, -1);
+}
+
+void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch)
+{
+	detach_branch_internal(hub, branch, true);
+}
+
+void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active)
+{
+	if (!hub || !branch) return;
+	if (active)
+	{
+		if (g_atomic_int_compare_and_exchange(&branch->active, 0, 1))
+		{
+			g_atomic_int_set(&branch->waiting_for_keyframe, 1);
+			update_active_destinations(hub, 1);
+		}
+	}
+	else
+	{
+		if (g_atomic_int_compare_and_exchange(&branch->active, 1, 0))
+		{
+			update_active_destinations(hub, -1);
+		}
 	}
 }
 
 void gst_master_pipeline_request_keyframe(gst_master_pipeline_t *hub)
 {
-	if (!hub || !hub->appsink) return;
+	if (!hub || !hub->tee) return;
 	GstEvent *event = gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0);
-	gst_element_send_event(hub->appsink, event);
+	gst_element_send_event(hub->tee, event);
 }
 
 gst_master_pipeline_t *gst_master_pipeline_create(const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t width, uint32_t height, uint32_t fps_num, uint32_t fps_den, bool gpu_input, gst_master_state_cb state_cb, gpointer user_data)
@@ -1918,8 +2191,13 @@ gst_master_pipeline_t *gst_master_pipeline_create(const char *custom_master_pipe
 gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t width, uint32_t height, uint32_t fps_num, uint32_t fps_den, bool gpu_input, GstVideoFormat raw_format, gst_master_state_cb state_cb, gpointer user_data)
 {
 	gst_master_pipeline_t *hub = bzalloc(sizeof(gst_master_pipeline_t));
-	g_mutex_init(&hub->subscriber_mutex);
+	g_mutex_init(&hub->branch_mutex);
 	g_mutex_init(&hub->state_mutex);
+	g_mutex_init(&hub->pts_mutex);
+
+	hub->clock = gst_system_clock_obtain();
+	if (hub->clock)
+		g_object_set(hub->clock, "clock-type", GST_CLOCK_TYPE_MONOTONIC, NULL);
 
 	hub->width = width;
 	hub->height = height;
@@ -1986,10 +2264,10 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 	if (hub->pipe)
 	{
 		hub->appsrc = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsrc");
-		hub->appsink = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsink");
+		hub->tee = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_tee");
 	}
 	if (custom_master_pipe && custom_master_pipe[0] &&
-	    hub->appsrc && hub->appsink &&
+	    hub->appsrc && hub->tee &&
 	    !validate_custom_master_appsrc(hub))
 	{
 		gst_master_pipeline_destroy(hub);
@@ -1998,13 +2276,13 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 
 	hub->active_destinations = 0;
 	GstStateChangeReturn state_ret = GST_STATE_CHANGE_FAILURE;
-	if (hub->pipe && hub->appsrc && hub->appsink)
+	if (hub->pipe && hub->appsrc && hub->tee)
 	{
 		state_ret = gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
 	}
 
 	/* If initial encoder failed to parse or failed state change, try fallback encoders */
-	if ((!hub->pipe || !hub->appsrc || !hub->appsink || state_ret == GST_STATE_CHANGE_FAILURE) &&
+	if ((!hub->pipe || !hub->appsrc || !hub->tee || state_ret == GST_STATE_CHANGE_FAILURE) &&
 	    (!custom_master_pipe || !custom_master_pipe[0]))
 	{
 		static const char *const fallback_encoders[] = {
@@ -2034,12 +2312,12 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 			blog(LOG_WARNING, "[obs-gstreamer-master] Encoder '%s' failed state change; trying '%s' (gpu_input=%s)",
 				hub->selected_encoder, candidate, hub->gpu_input ? "yes" : "no");
 
-			gst_element_set_state(hub->pipe, GST_STATE_NULL);
-			gst_object_unref(hub->appsrc);
-			gst_object_unref(hub->appsink);
+			if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_NULL);
+			if (hub->appsrc) gst_object_unref(hub->appsrc);
+			if (hub->tee) gst_object_unref(hub->tee);
 			hub->appsrc = NULL;
-			hub->appsink = NULL;
-			gst_object_unref(hub->pipe);
+			hub->tee = NULL;
+			if (hub->pipe) gst_object_unref(hub->pipe);
 			hub->pipe = NULL;
 
 			bfree(hub->selected_encoder);
@@ -2049,8 +2327,8 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 			if (!hub->pipe) continue;
 
 			hub->appsrc = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsrc");
-			hub->appsink = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsink");
-			if (!hub->appsrc || !hub->appsink) continue;
+			hub->tee = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_tee");
+			if (!hub->appsrc || !hub->tee) continue;
 
 			state_ret = gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
 			if (state_ret != GST_STATE_CHANGE_FAILURE)
@@ -2063,9 +2341,9 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 		blog(LOG_WARNING, "[obs-gstreamer-master] GPU input pipeline failed to initialize; retrying with CPU texture readback");
 		if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_NULL);
 		if (hub->appsrc) gst_object_unref(hub->appsrc);
-		if (hub->appsink) gst_object_unref(hub->appsink);
+		if (hub->tee) gst_object_unref(hub->tee);
 		hub->appsrc = NULL;
-		hub->appsink = NULL;
+		hub->tee = NULL;
 		if (hub->pipe) gst_object_unref(hub->pipe);
 		hub->pipe = NULL;
 		hub->gpu_input = false;
@@ -2077,10 +2355,10 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 			return NULL;
 		}
 		hub->appsrc = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsrc");
-		hub->appsink = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsink");
-		if (!hub->appsrc || !hub->appsink)
+		hub->tee = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_tee");
+		if (!hub->appsrc || !hub->tee)
 		{
-			blog(LOG_ERROR, "[obs-gstreamer-master] Fallback pipeline missing hub_appsrc or hub_appsink");
+			blog(LOG_ERROR, "[obs-gstreamer-master] Fallback pipeline missing hub_appsrc or hub_tee");
 			gst_master_pipeline_destroy(hub);
 			return NULL;
 		}
@@ -2145,11 +2423,6 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 		hub->cpu_frame_cache = g_new0(gstreamer_video_frame_cache_t, 1);
 	}
 
-	GstAppSinkCallbacks sink_cbs;
-	memset(&sink_cbs, 0, sizeof(sink_cbs));
-	sink_cbs.new_sample = video_new_sample_cb;
-	gst_app_sink_set_callbacks(GST_APP_SINK(hub->appsink), &sink_cbs, hub, NULL);
-
 	if (state_cb) state_cb(false, user_data);
 
 	return hub;
@@ -2160,9 +2433,37 @@ const char *gst_master_pipeline_get_codec(gst_master_pipeline_t *hub)
 	return (hub && hub->video_codec) ? hub->video_codec : "h264";
 }
 
+GstElement *gst_master_pipeline_get_pipe(gst_master_pipeline_t *hub)
+{
+	return hub ? hub->pipe : NULL;
+}
+
+GstElement *gst_master_pipeline_get_tee(gst_master_pipeline_t *hub)
+{
+	return hub ? hub->tee : NULL;
+}
+
+GstClock *gst_master_pipeline_get_clock(gst_master_pipeline_t *hub)
+{
+	return hub ? hub->clock : NULL;
+}
+
 void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 {
 	if (!hub) return;
+
+	/* Detach any remaining output branches before tearing down hub->pipe */
+	while (true)
+	{
+		g_mutex_lock(&hub->branch_mutex);
+		gst_master_branch_t *branch = (hub->branches && hub->branches->len > 0)
+			? g_ptr_array_index(hub->branches, 0)
+			: NULL;
+		g_mutex_unlock(&hub->branch_mutex);
+		if (!branch)
+			break;
+		detach_branch_internal(hub, branch, false);
+	}
 
 	if (hub->pipe)
 	{
@@ -2173,10 +2474,24 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 			gst_object_unref(bus);
 		}
 		gst_element_set_state(hub->pipe, GST_STATE_NULL);
-		if (hub->appsrc) gst_object_unref(hub->appsrc);
-		if (hub->appsink) gst_object_unref(hub->appsink);
+		if (hub->appsrc)
+		{
+			gst_object_unref(hub->appsrc);
+			hub->appsrc = NULL;
+		}
+		if (hub->tee)
+		{
+			gst_object_unref(hub->tee);
+			hub->tee = NULL;
+		}
 		gst_object_unref(hub->pipe);
 		hub->pipe = NULL;
+	}
+
+	if (hub->clock)
+	{
+		gst_object_unref(hub->clock);
+		hub->clock = NULL;
 	}
 
 	if (hub->stagesurf)
@@ -2238,22 +2553,14 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 	g_free(hub->cpu_frame_cache);
 	hub->cpu_frame_cache = NULL;
 
-	GPtrArray *subs = hub->subscribers;
-	if (subs)
+	if (hub->branches)
 	{
-		for (guint i = 0; i < subs->len; i++)
-		{
-			gst_pipeline_subscriber_t *sub = g_ptr_array_index(subs, i);
-			if (sub)
-			{
-				bfree(sub->name);
-				bfree(sub);
-			}
-		}
-		g_ptr_array_free(subs, TRUE);
+		g_ptr_array_free(hub->branches, TRUE);
+		hub->branches = NULL;
 	}
 
-	g_mutex_clear(&hub->subscriber_mutex);
+	g_mutex_clear(&hub->branch_mutex);
 	g_mutex_clear(&hub->state_mutex);
+	g_mutex_clear(&hub->pts_mutex);
 	bfree(hub);
 }
