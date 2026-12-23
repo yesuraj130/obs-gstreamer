@@ -1651,8 +1651,45 @@ static bool push_d3d11_texture(gst_master_pipeline_t *hub, gs_texture_t *texture
 	GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(hub->appsrc), buffer);
 	if (flow != GST_FLOW_OK)
 	{
-		blog(LOG_ERROR, "[obs-gstreamer-master] D3D11 texture push failed: flow=%s",
-			gst_flow_get_name(flow));
+		gint err_n = g_atomic_int_add(&hub->flow_error_log_count, 1) + 1;
+		if (err_n == 1 || err_n % 100 == 0)
+		{
+			GstState pipe_cur = GST_STATE_VOID_PENDING, pipe_pend = GST_STATE_VOID_PENDING;
+			GstStateChangeReturn pipe_ret = hub->pipe
+				? gst_element_get_state(hub->pipe, &pipe_cur, &pipe_pend, 0)
+				: GST_STATE_CHANGE_FAILURE;
+			GstState src_cur = GST_STATE_VOID_PENDING, src_pend = GST_STATE_VOID_PENDING;
+			GstStateChangeReturn src_ret = hub->appsrc
+				? gst_element_get_state(hub->appsrc, &src_cur, &src_pend, 0)
+				: GST_STATE_CHANGE_FAILURE;
+			gboolean pad_flushing = FALSE;
+			gboolean pad_eos = FALSE;
+			if (hub->appsrc)
+			{
+				GstPad *src_pad = gst_element_get_static_pad(hub->appsrc, "src");
+				if (src_pad)
+				{
+					pad_flushing = GST_PAD_IS_FLUSHING(src_pad);
+					pad_eos = GST_PAD_IS_EOS(src_pad);
+					gst_object_unref(src_pad);
+				}
+			}
+			blog(LOG_ERROR, "[obs-gstreamer-master] D3D11 texture push failed (#%d): flow=%s hub=%p pipe=%p active_dest=%d pipe_state=%s/%s ret=%s appsrc_state=%s/%s ret=%s src_pad_flushing=%d src_pad_eos=%d encoder=%s",
+				err_n,
+				gst_flow_get_name(flow),
+				(void *)hub,
+				(void *)hub->pipe,
+				g_atomic_int_get(&hub->active_destinations),
+				gst_element_state_get_name(pipe_cur),
+				gst_element_state_get_name(pipe_pend),
+				gst_element_state_change_return_get_name(pipe_ret),
+				gst_element_state_get_name(src_cur),
+				gst_element_state_get_name(src_pend),
+				gst_element_state_change_return_get_name(src_ret),
+				pad_flushing ? 1 : 0,
+				pad_eos ? 1 : 0,
+				hub->selected_encoder ? hub->selected_encoder : "unknown");
+		}
 		return false;
 	}
 
@@ -2260,6 +2297,7 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 	if (prev == 0 && updated > 0 && !g_atomic_int_get(&hub->destroying))
 	{
 		g_atomic_int_set(&hub->pipeline_failed, 0);
+		g_atomic_int_set(&hub->flow_error_log_count, 0);
 		hub->texture_drop_count = 0;
 		g_mutex_lock(&hub->pts_mutex);
 		hub->has_first_pts = false;
@@ -2270,8 +2308,32 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 		hub->last_pts = 0;
 		g_mutex_unlock(&hub->pts_mutex);
 
-		blog(LOG_INFO, "[obs-gstreamer-master] First destination active! Starting master encoder.");
-		if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
+		blog(LOG_INFO, "[obs-gstreamer-master] First destination active! Starting master encoder (hub=%p pipe=%p).",
+			(void *)hub, (void *)hub->pipe);
+		if (hub->pipe)
+		{
+			GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
+			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
+			GstStateChangeReturn get_ret = gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
+			if (set_ret == GST_STATE_CHANGE_FAILURE)
+			{
+				blog(LOG_ERROR, "[obs-gstreamer-master] set_state(PLAYING) FAILED (hub=%p pipe=%p set_ret=%s state=%s/%s get_ret=%s)",
+					(void *)hub, (void *)hub->pipe,
+					gst_element_state_change_return_get_name(set_ret),
+					gst_element_state_get_name(p_cur),
+					gst_element_state_get_name(p_pend),
+					gst_element_state_change_return_get_name(get_ret));
+			}
+			else
+			{
+				blog(LOG_INFO, "[obs-gstreamer-master] set_state(PLAYING) returned %s (hub=%p pipe=%p state=%s/%s get_ret=%s)",
+					gst_element_state_change_return_get_name(set_ret),
+					(void *)hub, (void *)hub->pipe,
+					gst_element_state_get_name(p_cur),
+					gst_element_state_get_name(p_pend),
+					gst_element_state_change_return_get_name(get_ret));
+			}
+		}
 
 		cb = hub->state_cb;
 		ud = hub->state_user_data;
@@ -2280,9 +2342,21 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 	}
 	else if (prev > 0 && updated == 0)
 	{
-		blog(LOG_INFO, "[obs-gstreamer-master] All destinations inactive. Pausing encoder pipeline (0%% CPU/GPU).");
+		blog(LOG_INFO, "[obs-gstreamer-master] All destinations inactive. Pausing encoder pipeline (0%% CPU/GPU, hub=%p pipe=%p).",
+			(void *)hub, (void *)hub->pipe);
 		if (hub->pipe && !g_atomic_int_get(&hub->destroying))
-			gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
+		{
+			GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
+			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
+			GstStateChangeReturn get_ret = gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
+			blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_INFO,
+				"[obs-gstreamer-master] set_state(PAUSED) returned %s (hub=%p pipe=%p state=%s/%s get_ret=%s)",
+				gst_element_state_change_return_get_name(set_ret),
+				(void *)hub, (void *)hub->pipe,
+				gst_element_state_get_name(p_cur),
+				gst_element_state_get_name(p_pend),
+				gst_element_state_change_return_get_name(get_ret));
+		}
 
 		g_mutex_lock(&hub->pts_mutex);
 		hub->has_first_pts = false;
@@ -2475,7 +2549,7 @@ static void cleanup_failed_attach_branch(gst_master_pipeline_t *hub, gst_master_
 	gst_master_branch_unref(branch); /* drop caller ref */
 }
 
-static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, bool already_in_pipe, gst_master_branch_error_cb error_cb, gpointer error_user_data, GDestroyNotify error_user_data_destroy)
+static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, bool already_in_pipe, bool activate_now, gst_master_branch_error_cb error_cb, gpointer error_user_data, GDestroyNotify error_user_data_destroy)
 {
 	if (!hub || !branch_bin || g_atomic_int_get(&hub->destroying))
 	{
@@ -2569,6 +2643,24 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 		(int)bin_state_ret);
 	if (bin_parent_before)
 		gst_object_unref(bin_parent_before);
+
+	/* Never sync/link a new branch into a pipeline that has dropped to NULL/READY */
+	if (pipe_cur < GST_STATE_PAUSED &&
+	    (pipe_pend == GST_STATE_VOID_PENDING || pipe_pend < GST_STATE_PAUSED))
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-master] Refusing to %s branch '%s' while master pipeline %p is in %s/%s (ret=%s)",
+			already_in_pipe ? "link" : "attach",
+			branch->name,
+			(void *)pipe_ref,
+			gst_element_state_get_name(pipe_cur),
+			gst_element_state_get_name(pipe_pend),
+			gst_element_state_change_return_get_name(pipe_state_ret));
+		gst_object_unref(sink_pad);
+		gst_object_unref(tee_ref);
+		gst_object_unref(pipe_ref);
+		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+		return NULL;
+	}
 
 	gboolean sync_ok = gst_element_sync_state_with_parent(branch_bin);
 	gboolean branch_failed = (g_atomic_int_get(&branch->failed) != 0);
@@ -2685,6 +2777,13 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 		return NULL;
 	}
 
+	if (!activate_now)
+	{
+		blog(LOG_INFO, "[obs-gstreamer-master] Branch '%s' %s to hub_tee (deferred activation)",
+			branch->name, already_in_pipe ? "linked" : "attached");
+		return branch;
+	}
+
 	/* Increment active_destinations before flipping branch->active=1 so a racing detach never undercounts */
 	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: activating destination for branch '%s'", branch->name);
 	update_active_destinations(hub, 1);
@@ -2709,22 +2808,32 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 
 gst_master_branch_t *gst_master_pipeline_attach_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe)
 {
-	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, false, NULL, NULL, NULL);
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, false, true, NULL, NULL, NULL);
 }
 
 gst_master_branch_t *gst_master_pipeline_attach_branch_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify)
 {
-	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, false, cb, user_data, destroy_notify);
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, false, true, cb, user_data, destroy_notify);
+}
+
+gst_master_branch_t *gst_master_pipeline_attach_branch_deferred_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify)
+{
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, false, false, cb, user_data, destroy_notify);
 }
 
 gst_master_branch_t *gst_master_pipeline_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe)
 {
-	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, true, NULL, NULL, NULL);
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, true, true, NULL, NULL, NULL);
 }
 
 gst_master_branch_t *gst_master_pipeline_link_branch_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify)
 {
-	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, true, cb, user_data, destroy_notify);
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, true, true, cb, user_data, destroy_notify);
+}
+
+gst_master_branch_t *gst_master_pipeline_link_branch_deferred_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify)
+{
+	return attach_or_link_branch(hub, branch_bin, name, wait_for_keyframe, true, false, cb, user_data, destroy_notify);
 }
 
 static void detach_branch_internal(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool decrement_active)
@@ -2870,6 +2979,12 @@ void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_maste
 {
 	if (!hub || !branch) return;
 	if (g_atomic_int_get(&branch->failed)) return;
+
+	g_mutex_lock(&hub->branch_mutex);
+	bool is_detaching = branch->detaching;
+	g_mutex_unlock(&hub->branch_mutex);
+	if (is_detaching && active) return;
+
 	if (active)
 	{
 		if (g_atomic_int_compare_and_exchange(&branch->active, 0, 1))
@@ -2885,6 +3000,35 @@ void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_maste
 			update_active_destinations(hub, -1);
 		}
 	}
+}
+
+void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub)
+{
+	if (!hub || g_atomic_int_get(&hub->destroying)) return;
+
+	g_mutex_lock(&hub->state_mutex);
+	if (hub->pipe && !g_atomic_int_get(&hub->destroying))
+	{
+		GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
+		GstStateChangeReturn get_ret = gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
+		if (p_cur < GST_STATE_PAUSED &&
+		    (p_pend == GST_STATE_VOID_PENDING || p_pend < GST_STATE_PAUSED))
+		{
+			GstState target = (g_atomic_int_get(&hub->active_destinations) > 0)
+				? GST_STATE_PLAYING
+				: GST_STATE_PAUSED;
+			GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, target);
+			blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_WARNING,
+				"[obs-gstreamer-master] Recovered master pipeline %p from %s/%s (get_ret=%s) to %s (set_ret=%s)",
+				(void *)hub->pipe,
+				gst_element_state_get_name(p_cur),
+				gst_element_state_get_name(p_pend),
+				gst_element_state_change_return_get_name(get_ret),
+				gst_element_state_get_name(target),
+				gst_element_state_change_return_get_name(set_ret));
+		}
+	}
+	g_mutex_unlock(&hub->state_mutex);
 }
 
 void gst_master_pipeline_request_keyframe(gst_master_pipeline_t *hub)
