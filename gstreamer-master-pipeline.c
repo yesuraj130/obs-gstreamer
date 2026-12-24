@@ -673,6 +673,19 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 		}
 		g_mutex_unlock(&hub->branch_mutex);
 
+		/* gst-rtsp-server attaches appsrc_stream_* to receive optional client->server
+		 * TCP interleaved input on a send-only mount; never let an unlinked/teardown
+		 * error from it kill the master pipeline or the outgoing RTSP branch. */
+		if (src_name && g_str_has_prefix(src_name, "appsrc_stream_"))
+		{
+			blog(LOG_WARNING, "[obs-gstreamer-master] Ignoring non-fatal RTSP client-input error from '%s': %s (debug: %s)",
+				src_name, err_text, debug_info ? debug_info : "none");
+			if (owner) gst_master_branch_unref(owner);
+			if (err) g_error_free(err);
+			g_free(debug_info);
+			return GST_BUS_DROP;
+		}
+
 		if (owner)
 		{
 			blog(LOG_ERROR, "[obs-gstreamer-master] Isolated error in branch '%s' (element '%s'): %s (debug: %s) — master pipeline unaffected",
@@ -724,6 +737,21 @@ static GstBusSyncReply master_bus_sync_handler(GstBus *bus, GstMessage *msg, gpo
 				gst_master_branch_unref(owner);
 			}
 
+			if (err) g_error_free(err);
+			g_free(debug_info);
+			return GST_BUS_DROP;
+		}
+
+		/* Also protect master pipeline from transient dynamic gst-rtsp-server
+		 * stream elements (appsink/multiudpsink/rtpfunnel/funnel) during teardown races. */
+		if (src_name &&
+		    (g_str_has_prefix(src_name, "appsink") ||
+		     g_str_has_prefix(src_name, "multiudpsink") ||
+		     g_str_has_prefix(src_name, "rtpfunnel") ||
+		     g_str_has_prefix(src_name, "funnel")))
+		{
+			blog(LOG_WARNING, "[obs-gstreamer-master] Ignoring unowned dynamic RTSP stream error from '%s': %s (debug: %s)",
+				src_name, err_text, debug_info ? debug_info : "none");
 			if (err) g_error_free(err);
 			g_free(debug_info);
 			return GST_BUS_DROP;
@@ -2354,6 +2382,24 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 		notify = (cb != NULL);
 		notify_active = true;
 	}
+	else if (prev > 0 && updated > 0 && !g_atomic_int_get(&hub->destroying))
+	{
+		/* If another destination connected while hub->pipe was temporarily PAUSED
+		 * (e.g. during RTSP prepare alongside active TCP/WebRTC), ensure PLAYING. */
+		if (hub->pipe)
+		{
+			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
+			gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
+			if (p_cur < GST_STATE_PLAYING && p_pend != GST_STATE_PLAYING)
+			{
+				GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
+				blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_INFO,
+					"[obs-gstreamer-master] Restored PLAYING state for additional active destination (hub=%p pipe=%p prev=%d updated=%d ret=%s)",
+					(void *)hub, (void *)hub->pipe, prev, updated,
+					gst_element_state_change_return_get_name(set_ret));
+			}
+		}
+	}
 	else if (prev > 0 && updated == 0)
 	{
 		blog(LOG_INFO, "[obs-gstreamer-master] All destinations inactive. Pausing encoder pipeline (0%% CPU/GPU, hub=%p pipe=%p).",
@@ -2705,110 +2751,201 @@ static gst_master_branch_t *attach_or_link_branch(gst_master_pipeline_t *hub, Gs
 		return NULL;
 	}
 
-	gboolean sync_ok = gst_element_sync_state_with_parent(branch_bin);
-	gboolean branch_failed = (g_atomic_int_get(&branch->failed) != 0);
-	if (!sync_ok || branch_failed)
+	bool link_before_sync = (already_in_pipe && bin_cur < GST_STATE_PAUSED);
+	if (link_before_sync)
 	{
-		GstState bin_cur_after = GST_STATE_VOID_PENDING, bin_pend_after = GST_STATE_VOID_PENDING;
-		GstStateChangeReturn bin_ret_after = gst_element_get_state(branch_bin, &bin_cur_after, &bin_pend_after, 0);
-		blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed to sync state with master pipeline (sync_ok=%d, branch_failed=%d, bin_state_after=%s/%s ret=%d); isolating without affecting master",
-			branch->name,
-			sync_ok ? 1 : 0,
-			branch_failed ? 1 : 0,
-			gst_element_state_get_name(bin_cur_after),
-			gst_element_state_get_name(bin_pend_after),
-			(int)bin_ret_after);
+		/* Pre-parented RTSP branch kept in READY (FLUSHING sink pad): link tee -> sink
+		 * FIRST so sticky CAPS on hub_tee do NOT flush synchronously on this thread during
+		 * gst_pad_link(), then unlock and sync branch_bin with hub->pipe. */
+		blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: linking READY branch '%s' before state sync",
+			branch->name);
 
-		if (GST_IS_BIN(branch_bin))
+		GstPad *tee_pad = gst_element_request_pad_simple(tee_ref, "src_%u");
+		if (!tee_pad)
 		{
-			GstIterator *it = gst_bin_iterate_elements(GST_BIN(branch_bin));
-			if (it)
-			{
-				GValue item = G_VALUE_INIT;
-				while (gst_iterator_next(it, &item) == GST_ITERATOR_OK)
-				{
-					GstElement *child = GST_ELEMENT(g_value_get_object(&item));
-					if (child)
-					{
-						GstState c_cur = GST_STATE_VOID_PENDING, c_pend = GST_STATE_VOID_PENDING;
-						GstStateChangeReturn c_ret = gst_element_get_state(child, &c_cur, &c_pend, 0);
-						blog(LOG_ERROR, "[obs-gstreamer-master]   child '%s': locked=%d state=%s/%s ret=%d",
-							GST_ELEMENT_NAME(child),
-							gst_element_is_locked_state(child) ? 1 : 0,
-							gst_element_state_get_name(c_cur),
-							gst_element_state_get_name(c_pend),
-							(int)c_ret);
-					}
-					g_value_reset(&item);
-				}
-				g_value_unset(&item);
-				gst_iterator_free(it);
-			}
+			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to request src pad from hub_tee for branch '%s'", branch->name);
+			gst_element_set_locked_state(branch_bin, FALSE);
+			gst_object_unref(sink_pad);
+			gst_object_unref(tee_ref);
+			gst_object_unref(pipe_ref);
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
 		}
 
-		gst_object_unref(sink_pad);
-		gst_object_unref(tee_ref);
-		gst_object_unref(pipe_ref);
-		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
-		return NULL;
-	}
-	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: synced state for branch '%s'; requesting tee pad",
-		branch->name);
+		gulong keyframe_probe_id = 0;
+		if (wait_for_keyframe)
+		{
+			keyframe_probe_id = gst_pad_add_probe(
+				sink_pad,
+				GST_PAD_PROBE_TYPE_BUFFER,
+				branch_keyframe_gate_probe,
+				gst_master_branch_ref(branch),
+				(GDestroyNotify)gst_master_branch_unref);
+		}
 
-	GstPad *tee_pad = gst_element_request_pad_simple(tee_ref, "src_%u");
-	if (!tee_pad)
-	{
-		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to request src pad from hub_tee for branch '%s'", branch->name);
-		gst_object_unref(sink_pad);
-		gst_object_unref(tee_ref);
-		gst_object_unref(pipe_ref);
-		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
-		return NULL;
-	}
-
-	gulong keyframe_probe_id = 0;
-	if (wait_for_keyframe)
-	{
-		keyframe_probe_id = gst_pad_add_probe(
-			sink_pad,
-			GST_PAD_PROBE_TYPE_BUFFER,
-			branch_keyframe_gate_probe,
-			gst_master_branch_ref(branch),
-			(GDestroyNotify)gst_master_branch_unref);
-	}
-
-	GstPad *tee_pad_ref = gst_object_ref(tee_pad);
-	g_mutex_lock(&hub->branch_mutex);
-	if (branch->detaching || g_atomic_int_get(&branch->failed))
-	{
+		GstPad *tee_pad_ref = gst_object_ref(tee_pad);
+		g_mutex_lock(&hub->branch_mutex);
+		if (branch->detaching || g_atomic_int_get(&branch->failed))
+		{
+			g_mutex_unlock(&hub->branch_mutex);
+			if (keyframe_probe_id)
+				gst_pad_remove_probe(sink_pad, keyframe_probe_id);
+			gst_element_release_request_pad(tee_ref, tee_pad_ref);
+			gst_object_unref(tee_pad_ref);
+			gst_object_unref(tee_pad);
+			gst_element_set_locked_state(branch_bin, FALSE);
+			gst_object_unref(sink_pad);
+			gst_object_unref(tee_ref);
+			gst_object_unref(pipe_ref);
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
+		}
+		branch->tee_pad = tee_pad;
+		branch->keyframe_probe_id = keyframe_probe_id;
 		g_mutex_unlock(&hub->branch_mutex);
-		if (keyframe_probe_id)
-			gst_pad_remove_probe(sink_pad, keyframe_probe_id);
-		gst_element_release_request_pad(tee_ref, tee_pad_ref);
+
+		GstPadLinkReturn link_ret = gst_pad_link(tee_pad_ref, sink_pad);
 		gst_object_unref(tee_pad_ref);
-		gst_object_unref(tee_pad);
+		gst_object_unref(sink_pad);
+		gst_object_unref(tee_ref);
+		if (link_ret != GST_PAD_LINK_OK || g_atomic_int_get(&branch->failed))
+		{
+			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to link hub_tee -> branch '%s': %s",
+				branch->name, gst_pad_link_get_name(link_ret));
+			gst_element_set_locked_state(branch_bin, FALSE);
+			gst_object_unref(pipe_ref);
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
+		}
+
+		gst_element_set_locked_state(branch_bin, FALSE);
+		gboolean sync_ok = gst_element_sync_state_with_parent(branch_bin);
+		gst_object_unref(pipe_ref);
+		gboolean branch_failed = (g_atomic_int_get(&branch->failed) != 0);
+		if (!sync_ok || branch_failed)
+		{
+			GstState bin_cur_after = GST_STATE_VOID_PENDING, bin_pend_after = GST_STATE_VOID_PENDING;
+			GstStateChangeReturn bin_ret_after = gst_element_get_state(branch_bin, &bin_cur_after, &bin_pend_after, 0);
+			blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed post-link state sync (sync_ok=%d, branch_failed=%d, bin_state_after=%s/%s ret=%d); isolating without affecting master",
+				branch->name,
+				sync_ok ? 1 : 0,
+				branch_failed ? 1 : 0,
+				gst_element_state_get_name(bin_cur_after),
+				gst_element_state_get_name(bin_pend_after),
+				(int)bin_ret_after);
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
+		}
+		blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: linked and synced READY branch '%s'", branch->name);
+	}
+	else
+	{
+		gst_element_set_locked_state(branch_bin, FALSE);
+		gboolean sync_ok = gst_element_sync_state_with_parent(branch_bin);
+		gboolean branch_failed = (g_atomic_int_get(&branch->failed) != 0);
+		if (!sync_ok || branch_failed)
+		{
+			GstState bin_cur_after = GST_STATE_VOID_PENDING, bin_pend_after = GST_STATE_VOID_PENDING;
+			GstStateChangeReturn bin_ret_after = gst_element_get_state(branch_bin, &bin_cur_after, &bin_pend_after, 0);
+			blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' failed to sync state with master pipeline (sync_ok=%d, branch_failed=%d, bin_state_after=%s/%s ret=%d); isolating without affecting master",
+				branch->name,
+				sync_ok ? 1 : 0,
+				branch_failed ? 1 : 0,
+				gst_element_state_get_name(bin_cur_after),
+				gst_element_state_get_name(bin_pend_after),
+				(int)bin_ret_after);
+
+			if (GST_IS_BIN(branch_bin))
+			{
+				GstIterator *it = gst_bin_iterate_elements(GST_BIN(branch_bin));
+				if (it)
+				{
+					GValue item = G_VALUE_INIT;
+					while (gst_iterator_next(it, &item) == GST_ITERATOR_OK)
+					{
+						GstElement *child = GST_ELEMENT(g_value_get_object(&item));
+						if (child)
+						{
+							GstState c_cur = GST_STATE_VOID_PENDING, c_pend = GST_STATE_VOID_PENDING;
+							GstStateChangeReturn c_ret = gst_element_get_state(child, &c_cur, &c_pend, 0);
+							blog(LOG_ERROR, "[obs-gstreamer-master]   child '%s': locked=%d state=%s/%s ret=%d",
+								GST_ELEMENT_NAME(child),
+								gst_element_is_locked_state(child) ? 1 : 0,
+								gst_element_state_get_name(c_cur),
+								gst_element_state_get_name(c_pend),
+								(int)c_ret);
+						}
+						g_value_reset(&item);
+					}
+					g_value_unset(&item);
+					gst_iterator_free(it);
+				}
+			}
+
+			gst_object_unref(sink_pad);
+			gst_object_unref(tee_ref);
+			gst_object_unref(pipe_ref);
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
+		}
+		blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: synced state for branch '%s'; requesting tee pad",
+			branch->name);
+
+		GstPad *tee_pad = gst_element_request_pad_simple(tee_ref, "src_%u");
+		if (!tee_pad)
+		{
+			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to request src pad from hub_tee for branch '%s'", branch->name);
+			gst_object_unref(sink_pad);
+			gst_object_unref(tee_ref);
+			gst_object_unref(pipe_ref);
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
+		}
+
+		gulong keyframe_probe_id = 0;
+		if (wait_for_keyframe)
+		{
+			keyframe_probe_id = gst_pad_add_probe(
+				sink_pad,
+				GST_PAD_PROBE_TYPE_BUFFER,
+				branch_keyframe_gate_probe,
+				gst_master_branch_ref(branch),
+				(GDestroyNotify)gst_master_branch_unref);
+		}
+
+		GstPad *tee_pad_ref = gst_object_ref(tee_pad);
+		g_mutex_lock(&hub->branch_mutex);
+		if (branch->detaching || g_atomic_int_get(&branch->failed))
+		{
+			g_mutex_unlock(&hub->branch_mutex);
+			if (keyframe_probe_id)
+				gst_pad_remove_probe(sink_pad, keyframe_probe_id);
+			gst_element_release_request_pad(tee_ref, tee_pad_ref);
+			gst_object_unref(tee_pad_ref);
+			gst_object_unref(tee_pad);
+			gst_object_unref(sink_pad);
+			gst_object_unref(tee_ref);
+			gst_object_unref(pipe_ref);
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
+		}
+		branch->tee_pad = tee_pad;
+		branch->keyframe_probe_id = keyframe_probe_id;
+		g_mutex_unlock(&hub->branch_mutex);
+
+		blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: linking hub_tee -> branch '%s'", branch->name);
+		GstPadLinkReturn link_ret = gst_pad_link(tee_pad_ref, sink_pad);
+		gst_object_unref(tee_pad_ref);
 		gst_object_unref(sink_pad);
 		gst_object_unref(tee_ref);
 		gst_object_unref(pipe_ref);
-		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
-		return NULL;
-	}
-	branch->tee_pad = tee_pad;
-	branch->keyframe_probe_id = keyframe_probe_id;
-	g_mutex_unlock(&hub->branch_mutex);
-
-	blog(LOG_INFO, "[obs-gstreamer-master] attach_or_link_branch: linking hub_tee -> branch '%s'", branch->name);
-	GstPadLinkReturn link_ret = gst_pad_link(tee_pad_ref, sink_pad);
-	gst_object_unref(tee_pad_ref);
-	gst_object_unref(sink_pad);
-	gst_object_unref(tee_ref);
-	gst_object_unref(pipe_ref);
-	if (link_ret != GST_PAD_LINK_OK || g_atomic_int_get(&branch->failed))
-	{
-		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to link hub_tee -> branch '%s': %s",
-			branch->name, gst_pad_link_get_name(link_ret));
-		cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
-		return NULL;
+		if (link_ret != GST_PAD_LINK_OK || g_atomic_int_get(&branch->failed))
+		{
+			blog(LOG_ERROR, "[obs-gstreamer-master] Failed to link hub_tee -> branch '%s': %s",
+				branch->name, gst_pad_link_get_name(link_ret));
+			cleanup_failed_attach_branch(hub, branch, branch_bin, already_in_pipe);
+			return NULL;
+		}
 	}
 
 	g_mutex_lock(&hub->branch_mutex);
@@ -3057,12 +3194,12 @@ void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub)
 	{
 		GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
 		GstStateChangeReturn get_ret = gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
-		if (p_cur < GST_STATE_PAUSED &&
-		    (p_pend == GST_STATE_VOID_PENDING || p_pend < GST_STATE_PAUSED))
+		GstState target = (g_atomic_int_get(&hub->active_destinations) > 0)
+			? GST_STATE_PLAYING
+			: GST_STATE_PAUSED;
+		if (p_cur < target &&
+		    (p_pend == GST_STATE_VOID_PENDING || p_pend < target))
 		{
-			GstState target = (g_atomic_int_get(&hub->active_destinations) > 0)
-				? GST_STATE_PLAYING
-				: GST_STATE_PAUSED;
 			GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, target);
 			blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_WARNING,
 				"[obs-gstreamer-master] Recovered master pipeline %p from %s/%s (get_ret=%s) to %s (set_ret=%s)",

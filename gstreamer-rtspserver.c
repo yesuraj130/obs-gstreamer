@@ -671,7 +671,7 @@ static void hub_rtsp_pipe_element_added_cb(GstBin *bin, GstElement *element, gpo
 		bool is_ours = (element == rtpbin) ||
 			(!hub_rtsp_is_foreign_hub_element(element, branch_bin, rtpbin) &&
 			 !(snapshot && hub_rtsp_ptr_array_contains(snapshot, element)));
-		if (is_ours) {
+		if (is_ours && element == rtpbin) {
 			GstState pipe_cur = GST_STATE_VOID_PENDING, elem_cur = GST_STATE_VOID_PENDING;
 			gst_element_get_state(GST_ELEMENT(bin), &pipe_cur, NULL, 0);
 			gst_element_get_state(element, &elem_cur, NULL, 0);
@@ -686,6 +686,31 @@ static void hub_rtsp_pipe_element_added_cb(GstBin *bin, GstElement *element, gpo
 					gst_element_state_get_name(after_cur),
 					gst_element_state_get_name(after_pend));
 			}
+		} else if (is_ours) {
+			/* Do NOT sync gst_rtsp_stream_join_bin() helper elements (e.g. appsrc_stream_0,
+			 * multiudpsink, appsink, funnel) inside element-added: gst_bin_add() fires
+			 * BEFORE join_bin links their pads, so syncing a live appsrc here starts its
+			 * streaming task unlinked (not-linked -1). Let join_bin() link and sync them;
+			 * only track ownership here for deterministic cleanup on disconnect/error. */
+			g_mutex_lock(&self->lock);
+			if (!self->cleaned_up) {
+				if (!self->owned_elements)
+					self->owned_elements = g_ptr_array_new_with_free_func(gst_object_unref);
+				if (!hub_rtsp_ptr_array_contains(self->owned_elements, element))
+					g_ptr_array_add(self->owned_elements, gst_object_ref(element));
+			}
+			gst_master_pipeline_t *hub_ref = (!self->cleaned_up && self->hub) ? gst_master_pipeline_ref(self->hub) : NULL;
+			gst_master_branch_t *branch_ref = (!self->cleaned_up && self->master_branch) ? gst_master_branch_ref(self->master_branch) : NULL;
+			g_mutex_unlock(&self->lock);
+
+			if (hub_ref && branch_ref)
+				gst_master_pipeline_add_branch_extra_element(hub_ref, branch_ref, element);
+			if (branch_ref) gst_master_branch_unref(branch_ref);
+			if (hub_ref) gst_master_pipeline_unref(hub_ref);
+
+			blog(LOG_INFO, "[obs-gstreamer-rtspserver] element-added recorded stream element '%s' for branch='%s'",
+				GST_ELEMENT_NAME(element),
+				bname ? bname : "RTSP");
 		}
 	}
 
@@ -782,7 +807,17 @@ static bool hub_rtsp_media_link_for_preroll(HubRTSPMedia *self, const char *reas
 
 		g_mutex_lock(&self->lock);
 		bool still_valid = !self->cleaned_up;
+		GPtrArray *extra_copy = (still_valid && self->owned_elements) ? g_ptr_array_ref(self->owned_elements) : NULL;
 		g_mutex_unlock(&self->lock);
+
+		if (extra_copy) {
+			for (guint i = 0; i < extra_copy->len; i++) {
+				GstElement *elem = GST_ELEMENT(g_ptr_array_index(extra_copy, i));
+				if (elem)
+					gst_master_pipeline_add_branch_extra_element(hub, branch, elem);
+			}
+			g_ptr_array_unref(extra_copy);
+		}
 
 		if (still_valid) {
 			blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_link_for_preroll (%s, branch='%s'): activating destination on hub_tee for preroll",
@@ -1014,15 +1049,13 @@ static gboolean hub_rtsp_is_linked_to_other_rtpbin(GstElement *elem, GstElement 
 
 static void hub_rtsp_media_remove_elements_from_pipe(GstElement *hub_pipe, GstElement *rtpbin, GPtrArray *owned_elements, GstElement *branch_bin, const char *bname)
 {
-	if (!hub_pipe) return;
-
 	if (owned_elements) {
 		for (guint i = 0; i < owned_elements->len; i++) {
 			GstElement *elem = GST_ELEMENT(g_ptr_array_index(owned_elements, i));
 			if (!elem || elem == rtpbin || elem == branch_bin)
 				continue;
 			GstObject *parent = gst_object_get_parent(GST_OBJECT(elem));
-			if (parent == GST_OBJECT(hub_pipe)) {
+			if (hub_pipe && parent == GST_OBJECT(hub_pipe)) {
 				if (hub_rtsp_is_linked_to_other_rtpbin(elem, rtpbin, hub_pipe)) {
 					blog(LOG_WARNING, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: skipping element '%s' linked to another hub_rtpbin ('%s')",
 						GST_ELEMENT_NAME(elem), bname ? bname : "RTSP");
@@ -1032,6 +1065,20 @@ static void hub_rtsp_media_remove_elements_from_pipe(GstElement *hub_pipe, GstEl
 					gst_element_set_state(elem, GST_STATE_NULL);
 					gst_bin_remove(GST_BIN(hub_pipe), elem);
 				}
+			} else if (!parent && !hub_rtsp_is_linked_to_other_rtpbin(elem, rtpbin, hub_pipe)) {
+				/* gst_rtsp_stream_leave_bin() can remove elements such as appsrc_stream_0
+				 * from hub_pipe without resetting them to GST_STATE_NULL, leaving their
+				 * task thread running. Explicitly stop unparented elements here. */
+				GstState e_cur = GST_STATE_VOID_PENDING, e_pend = GST_STATE_VOID_PENDING;
+				gst_element_get_state(elem, &e_cur, &e_pend, 0);
+				if (e_cur != GST_STATE_NULL || e_pend != GST_STATE_NULL) {
+					blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: stopping unparented stream element '%s' (%s/%s -> NULL, '%s')",
+						GST_ELEMENT_NAME(elem),
+						gst_element_state_get_name(e_cur),
+						gst_element_state_get_name(e_pend),
+						bname ? bname : "RTSP");
+					gst_element_set_state(elem, GST_STATE_NULL);
+				}
 			}
 			if (parent) gst_object_unref(parent);
 		}
@@ -1039,22 +1086,33 @@ static void hub_rtsp_media_remove_elements_from_pipe(GstElement *hub_pipe, GstEl
 
 	if (rtpbin) {
 		GstObject *rtp_parent = gst_object_get_parent(GST_OBJECT(rtpbin));
-		if (rtp_parent == GST_OBJECT(hub_pipe)) {
+		if (hub_pipe && rtp_parent == GST_OBJECT(hub_pipe)) {
 			blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: removing rtpbin '%s' from hub_pipe ('%s')",
 				GST_ELEMENT_NAME(rtpbin), bname ? bname : "RTSP");
 			gst_element_set_state(rtpbin, GST_STATE_NULL);
 			gst_bin_remove(GST_BIN(hub_pipe), rtpbin);
+		} else if (!rtp_parent) {
+			GstState r_cur = GST_STATE_VOID_PENDING, r_pend = GST_STATE_VOID_PENDING;
+			gst_element_get_state(rtpbin, &r_cur, &r_pend, 0);
+			if (r_cur != GST_STATE_NULL || r_pend != GST_STATE_NULL)
+				gst_element_set_state(rtpbin, GST_STATE_NULL);
 		}
 		if (rtp_parent) gst_object_unref(rtp_parent);
 	}
 
 	if (branch_bin) {
+		gst_element_set_locked_state(branch_bin, FALSE);
 		GstObject *parent = gst_object_get_parent(GST_OBJECT(branch_bin));
-		if (parent == GST_OBJECT(hub_pipe)) {
+		if (hub_pipe && parent == GST_OBJECT(hub_pipe)) {
 			blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_cleanup_branch: removing branch_bin '%s' from hub_pipe ('%s')",
 				GST_ELEMENT_NAME(branch_bin), bname ? bname : "RTSP");
 			gst_element_set_state(branch_bin, GST_STATE_NULL);
 			gst_bin_remove(GST_BIN(hub_pipe), branch_bin);
+		} else if (!parent) {
+			GstState b_cur = GST_STATE_VOID_PENDING, b_pend = GST_STATE_VOID_PENDING;
+			gst_element_get_state(branch_bin, &b_cur, &b_pend, 0);
+			if (b_cur != GST_STATE_NULL || b_pend != GST_STATE_NULL)
+				gst_element_set_state(branch_bin, GST_STATE_NULL);
 		}
 		if (parent) gst_object_unref(parent);
 	}
@@ -1118,6 +1176,7 @@ static gboolean hub_rtsp_media_async_leave_cb(gpointer user_data)
 				else
 					gst_object_unref(rtp_parent);
 			}
+			gst_element_set_state(GST_ELEMENT(dummy), GST_STATE_NULL);
 		}
 	}
 
@@ -1274,6 +1333,7 @@ static gst_master_pipeline_t *hub_rtsp_media_cleanup_branch(HubRTSPMedia *self, 
 				else
 					gst_object_unref(rtp_parent);
 			}
+			gst_element_set_state(GST_ELEMENT(dummy), GST_STATE_NULL);
 		}
 	}
 
@@ -1687,24 +1747,27 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 	if (bin_parent)
 		gst_object_unref(bin_parent);
 
-	/* Do NOT link hub_tee -> branch_bin:sink here in construct(): on reconnect, hub_tee
-	 * already has sticky caps, and gst_pad_link() pushes them into pay0:src before
-	 * prepare()/gst_rtsp_stream_join_bin() has created rtpbin, crashing gstrtspserver.
-	 * However, DO sync branch_bin to hub_pipe's state (PAUSED) while unlinked so
-	 * queue/errorignore/pay0 are not left in NULL when default_prepare() finds hub_pipe
-	 * already PAUSED. Linking stays deferred to hub_rtsp_media_activate_once(). */
-	gboolean bin_synced = FALSE;
+	/* Do NOT link hub_tee -> branch_bin:sink here in construct(), AND keep branch_bin
+	 * locked in GST_STATE_READY so its sink pad remains FLUSHING until
+	 * attach_or_link_branch() links tee_pad -> sink_pad and then unlocks/syncs it.
+	 * If branch_bin is already in PAUSED/PLAYING when hub_tee has sticky CAPS from
+	 * an earlier session, gst_pad_link() synchronously pushes CAPS into pay0:src's
+	 * preroll probe on gst_hub_rtsp_loop while prepare() is still running, crashing
+	 * gstrtspserver on reconnect. */
+	GstStateChangeReturn ready_ret = GST_STATE_CHANGE_SUCCESS;
 	GstState pipe_cur = GST_STATE_VOID_PENDING, pipe_pend = GST_STATE_VOID_PENDING;
 	GstState bin_cur = GST_STATE_VOID_PENDING, bin_pend = GST_STATE_VOID_PENDING;
 	if (already_in_pipe && branch_bin) {
-		bin_synced = gst_element_sync_state_with_parent(branch_bin);
+		ready_ret = gst_element_set_state(branch_bin, GST_STATE_READY);
+		gst_element_set_locked_state(branch_bin, TRUE);
 		gst_element_get_state(branch_bin, &bin_cur, &bin_pend, 0);
 	}
 	if (hub_pipe)
 		gst_element_get_state(hub_pipe, &pipe_cur, &pipe_pend, 0);
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_factory_construct: deferred hub_tee link for branch='%s' (branch_bin=%p, hub_pipe=%p, already_in_pipe=%d, bin_synced=%d, bin_state=%s/%s, pipe_state=%s/%s)",
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_factory_construct: deferred hub_tee link for branch='%s' (branch_bin=%p, hub_pipe=%p, already_in_pipe=%d, ready_ret=%s, locked=1, bin_state=%s/%s, pipe_state=%s/%s)",
 		hub_media->branch_name, (void *)branch_bin, (void *)hub_pipe,
-		already_in_pipe ? 1 : 0, bin_synced ? 1 : 0,
+		already_in_pipe ? 1 : 0,
+		gst_element_state_change_return_get_name(ready_ret),
 		gst_element_state_get_name(bin_cur), gst_element_state_get_name(bin_pend),
 		gst_element_state_get_name(pipe_cur), gst_element_state_get_name(pipe_pend));
 	if (hub_pipe) gst_object_unref(hub_pipe);
@@ -3035,6 +3098,7 @@ void gst_render_hub_shutdown(void)
 	while (true) {
 		g_mutex_lock(&g_hub_mutex);
 		if (!g_branches) {
+			g_mutex_unlock(&g_hub_mutex);
 			break;
 		}
 		stop_branch_internal(g_branches); /* unlocks g_hub_mutex */
@@ -3059,5 +3123,4 @@ void gst_render_hub_shutdown(void)
 	if (ctx_to_unref) {
 		g_main_context_unref(ctx_to_unref);
 	}
-	g_mutex_unlock(&g_hub_mutex);
 }
