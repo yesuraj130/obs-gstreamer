@@ -2400,6 +2400,24 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 			}
 		}
 	}
+	else if (prev > 0 && updated > 0 && !g_atomic_int_get(&hub->destroying))
+	{
+		/* If another destination connected while hub->pipe was temporarily PAUSED
+		 * (e.g. during RTSP prepare alongside active TCP/WebRTC), ensure PLAYING. */
+		if (hub->pipe)
+		{
+			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
+			gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
+			if (p_cur < GST_STATE_PLAYING && p_pend != GST_STATE_PLAYING)
+			{
+				GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
+				blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_INFO,
+					"[obs-gstreamer-master] Restored PLAYING state for additional active destination (hub=%p pipe=%p prev=%d updated=%d ret=%s)",
+					(void *)hub, (void *)hub->pipe, prev, updated,
+					gst_element_state_change_return_get_name(set_ret));
+			}
+		}
+	}
 	else if (prev > 0 && updated == 0)
 	{
 		blog(LOG_INFO, "[obs-gstreamer-master] All destinations inactive. Pausing encoder pipeline (0%% CPU/GPU, hub=%p pipe=%p).",
