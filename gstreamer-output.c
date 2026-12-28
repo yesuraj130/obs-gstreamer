@@ -816,8 +816,6 @@ void gstreamer_output_get_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "webrtc_http_port", "8888");
 	obs_data_set_default_string(settings, "webrtc_stun_server", "");
 	obs_data_set_default_string(settings, "webrtc_turn_server", "");
-	obs_data_set_default_string(settings, "webrtc_web_root", "");
-	obs_data_set_default_string(settings, "webrtc_signaling_url", "ws://127.0.0.1:8443");
 }
 
 obs_properties_t *gstreamer_output_get_properties(void *data)
@@ -838,22 +836,16 @@ obs_properties_t *gstreamer_output_get_properties(void *data)
 
 	obs_property_t *webrtc_enabled = obs_properties_add_bool(props, "webrtc_output", "Start WebRTC output");
 	obs_property_set_long_description(webrtc_enabled,
-		"Serve the OBS scene to browsers via an embedded WHEP (WebRTC) server on http://<host>:8888/.");
+		"Serve the OBS scene via a WHEP (WebRTC) endpoint at http://<host>:8888/whep/endpoint.");
 
 	obs_property_t *http_port = obs_properties_add_text(props, "webrtc_http_port", "WebRTC HTTP port", OBS_TEXT_DEFAULT);
-	obs_property_set_long_description(http_port, "HTTP port for the embedded WHEP server and viewer page, default 8888");
+	obs_property_set_long_description(http_port, "HTTP port for the WHEP endpoint, default 8888");
 
 	obs_property_t *stun = obs_properties_add_text(props, "webrtc_stun_server", "WebRTC STUN server", OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(stun, "Optional STUN server such as stun://stun.l.google.com:19302. Leave empty for LAN-only viewing.");
 
 	obs_property_t *turn = obs_properties_add_text(props, "webrtc_turn_server", "WebRTC TURN server", OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(turn, "Optional TURN relay (e.g. turn://user:pass@host:port or turns://user:pass@host:443?transport=tcp). Required for Cloud/WAN without open UDP; leave empty for LAN.");
-
-	obs_property_t *web_root = obs_properties_add_text(props, "webrtc_web_root", "WebRTC web root", OBS_TEXT_DEFAULT);
-	obs_property_set_long_description(web_root, "Folder with viewer page files (index.html, style.css, app.js). Empty = ~/.local/share/obs-gstreamer/webrtc");
-
-	// Legacy key kept for saved configs; ignored at runtime.
-	obs_properties_add_text(props, "webrtc_signaling_url", "WebRTC signaling URL (legacy, ignored)", OBS_TEXT_DEFAULT);
 
 	obs_property_t *prop = obs_properties_add_text(props, "pipeline", "Pipeline", OBS_TEXT_MULTILINE);
 	obs_property_set_long_description(prop, "pipeline for gstreamer-output. This is ignored when RTSP server or WebRTC output mode is enabled.");

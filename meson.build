@@ -71,19 +71,7 @@ if not dock_opt.disabled()
 endif
 
 webrtc_opt = get_option('webrtc')
-webrtc_deps = []
-enable_webrtc = false
-
-if not webrtc_opt.disabled()
-  gst_webrtc_dep = dependency('gstreamer-webrtc-1.0', required : webrtc_opt)
-  gst_sdp_dep = dependency('gstreamer-sdp-1.0', required : webrtc_opt)
-  libsoup_dep = dependency('libsoup-3.0', required : webrtc_opt)
-
-  if gst_webrtc_dep.found() and gst_sdp_dep.found() and libsoup_dep.found()
-    enable_webrtc = true
-    webrtc_deps = [gst_webrtc_dep, gst_sdp_dep, libsoup_dep]
-  endif
-endif
+enable_webrtc = not webrtc_opt.disabled()
 
 extra_c_args = []
 if enable_webrtc
@@ -174,8 +162,6 @@ else
   endif
   extra_c_args += ['-DENABLE_DOCK=0']
 endif
-
-deps += webrtc_deps
 
 cc = meson.get_compiler('c')
 obs_inc = []

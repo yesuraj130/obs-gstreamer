@@ -122,7 +122,6 @@ struct GstDestination {
 	std::string webrtc_port;
 	std::string webrtc_stun;
 	std::string webrtc_turn;
-	std::string webrtc_web_root;
 	struct gstreamer_webrtc *webrtc_branch;
 
 	/* Custom Pipeline specifics */
@@ -149,7 +148,6 @@ struct GstDestination {
 		  webrtc_port("8888"),
 		  webrtc_stun(""),
 		  webrtc_turn(""),
-		  webrtc_web_root(""),
 		  webrtc_branch(nullptr),
 		  custom_pipeline("autovideosink sync=false"),
 		  custom_branch(nullptr),
@@ -317,7 +315,6 @@ static void save_dock_config(obs_data_t *save_data)
 			obs_data_set_string(dObj, "webrtc_port", d->webrtc_port.c_str());
 			obs_data_set_string(dObj, "webrtc_stun", d->webrtc_stun.c_str());
 			obs_data_set_string(dObj, "webrtc_turn", d->webrtc_turn.c_str());
-			obs_data_set_string(dObj, "webrtc_web_root", d->webrtc_web_root.c_str());
 			obs_data_set_string(dObj, "custom_pipeline", d->custom_pipeline.c_str());
 			obs_data_set_string(dObj, "tcp_host", d->tcp_host.c_str());
 			obs_data_set_string(dObj, "tcp_port", d->tcp_port.c_str());
@@ -410,7 +407,6 @@ static void load_dock_config(obs_data_t *save_data)
 				dest->webrtc_port = read_data_string(dObj, "webrtc_port", "8888");
 				dest->webrtc_stun = read_data_string(dObj, "webrtc_stun");
 				dest->webrtc_turn = read_data_string(dObj, "webrtc_turn");
-				dest->webrtc_web_root = read_data_string(dObj, "webrtc_web_root");
 				dest->custom_pipeline = read_data_string(dObj, "custom_pipeline", "autovideosink sync=false");
 				dest->tcp_host = read_data_string(dObj, "tcp_host", "0.0.0.0");
 				dest->tcp_port = read_data_string(dObj, "tcp_port", "5000");
@@ -662,7 +658,6 @@ static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 			dest->webrtc_port.c_str(),
 			dest->webrtc_stun.c_str(),
 			dest->webrtc_turn.c_str(),
-			dest->webrtc_web_root.c_str(),
 			effective_enc.c_str()
 		);
 
@@ -928,11 +923,9 @@ public:
 		m_webrtcStunEdit->setPlaceholderText("stun://stun.l.google.com:19302 (Optional; Leave blank on LAN)");
 		m_webrtcTurnEdit = new QLineEdit(QString::fromStdString(dest->webrtc_turn), this);
 		m_webrtcTurnEdit->setPlaceholderText("turn://user:pass@host:port (Required for Cloud/WAN; Leave blank on LAN)");
-		m_webrtcRootEdit = new QLineEdit(QString::fromStdString(dest->webrtc_web_root), this);
 		webrtcForm->addRow("WHEP Port:", m_webrtcPortEdit);
 		webrtcForm->addRow("STUN Server:", m_webrtcStunEdit);
 		webrtcForm->addRow("TURN Server:", m_webrtcTurnEdit);
-		webrtcForm->addRow("Web Root Path:", m_webrtcRootEdit);
 		m_typeStack->addWidget(m_webrtcGroup);
 
 		/* Custom Pipeline Section - fills full width and height with no empty top/bottom space */
@@ -1059,7 +1052,6 @@ private:
 		m_dest->webrtc_port = m_webrtcPortEdit->text().toStdString();
 		m_dest->webrtc_stun = m_webrtcStunEdit->text().toStdString();
 		m_dest->webrtc_turn = m_webrtcTurnEdit->text().toStdString();
-		m_dest->webrtc_web_root = m_webrtcRootEdit->text().toStdString();
 
 		m_dest->custom_pipeline = m_customPipeEdit->toPlainText().toStdString();
 
@@ -1089,7 +1081,6 @@ private:
 	QLineEdit *m_webrtcPortEdit;
 	QLineEdit *m_webrtcStunEdit;
 	QLineEdit *m_webrtcTurnEdit;
-	QLineEdit *m_webrtcRootEdit;
 
 	QGroupBox *m_customGroup;
 	QPlainTextEdit *m_customPipeEdit;

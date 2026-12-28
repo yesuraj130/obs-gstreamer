@@ -362,7 +362,7 @@ jobs:
             build-essential g++ ninja-build python3-pip pkg-config \
             libobs-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libgstreamer-plugins-bad1.0-dev libgstrtspserver-1.0-dev \
-            libsoup-3.0-dev qt6-base-dev
+            qt6-base-dev
           pkg-config --atleast-version=1.28.0 gstreamer-1.0
           pkg-config --modversion gstreamer-1.0
           pip3 install --upgrade meson
