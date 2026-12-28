@@ -116,6 +116,7 @@ sources = [
   'gstreamer-filter.c',
   'gstreamer-output.c',
   'gstreamer-webrtc.c',
+  'gstreamer-rtsp-whep.c',
   version_c,
 ]
 

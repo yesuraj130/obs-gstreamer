@@ -28,6 +28,7 @@
 #include "gstreamer-filter-callback.h"
 #include "gstreamer-render-callback.h"
 #include "gstreamer-rtspserver.h"
+#include "gstreamer-rtsp-whep.h"
 
 OBS_DECLARE_MODULE()
 
@@ -190,9 +191,15 @@ bool obs_module_load(void)
 	return true;
 }
 
+void obs_module_post_load(void)
+{
+	gstreamer_rtsp_whep_register();
+}
+
 void obs_module_unload(void)
 {
 	blog(LOG_INFO, "[obs-gstreamer] Unloading plugin...");
+	gstreamer_rtsp_whep_shutdown();
 	gstreamer_dock_unregister();
 	gst_render_hub_shutdown();
 	gstreamer_encoder_callback_unregister();

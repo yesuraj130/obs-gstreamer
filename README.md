@@ -189,6 +189,31 @@ root.
   OBS log.
 
 
+## Standalone RTSP-to-WebRTC (WHEP) Relay
+
+The plugin registers an optional OBS WebSocket v5 vendor named `"obs-gstreamer"`
+(soft-loaded; the plugin still loads if `obs-websocket` is absent). It starts an
+independent, zero-reencode `rtspsrc` -> `whepserversink` pipeline per unique RTSP
+URL without modifying any OBS source or `tee`, shares one ingest across multiple
+viewers, and stops automatically 10 seconds after the last viewer disconnects.
+
+See [`docs/RTSP-WEBRTC-PROTOCOL.md`](docs/RTSP-WEBRTC-PROTOCOL.md) for
+`CallVendorRequest` JSON payloads and events.
+
+### Windows & Linux Runtime Dependencies
+
+Requires **GStreamer 1.28+** with these runtime plugins available:
+- `rswebrtc` (`whepserversink`)
+- `nice`, `dtls`, `srtp`, `sctp`, `webrtc`
+- `rtsp` (`rtspsrc`), `rtp` (`rtph264depay`, `rtph265depay`), `videoparsersbad` (`h264parse`, `h265parse`)
+
+On Windows, the official GStreamer 1.28 MSVC installer includes `rswebrtc` and
+the plugins above; make sure its `bin` directory is on `PATH`. If any required
+plugin is missing, `webrtc_start_rtsp` returns `{ "error": "missing_plugin" }`
+with the missing element names instead of crashing OBS.
+
+
+
 ## Codespace Development Environment
 
 This project includes a reproducible GitHub Codespaces development environment.
