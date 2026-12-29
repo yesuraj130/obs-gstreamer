@@ -832,7 +832,10 @@ obs_properties_t *gstreamer_output_get_properties(void *data)
 	obs_property_t *service = obs_properties_add_text(props, "rtsp_service", "RTSP service", OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(service, "RTSP port or service name such as 8554");
 	obs_property_t *rtsp_pipeline = obs_properties_add_text(props, "rtsp_pipeline", "RTSP pipeline", OBS_TEXT_MULTILINE);
-	obs_property_set_long_description(rtsp_pipeline, "RTSP media-factory pipeline. Keep appsrc named appsrc_video and the RTP payloader named pay0.");
+	obs_property_set_long_description(rtsp_pipeline,
+		"Standalone RTSP output pipelines use appsrc named appsrc_video and an RTP payloader named pay0. "
+		"When serving the master pipeline's encoded hub, provide only downstream processing/payloader elements; "
+		"the input is supplied by proxysrc, and appsrc-based settings use the default encoded payloader chain.");
 
 	obs_property_t *webrtc_enabled = obs_properties_add_bool(props, "webrtc_output", "Start WebRTC output");
 	obs_property_set_long_description(webrtc_enabled,
