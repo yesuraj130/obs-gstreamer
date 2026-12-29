@@ -1879,10 +1879,8 @@ struct gst_hub_branch {
 	bool is_pipeline;
 	bool is_tcp;
 	int client_count;
-	volatile gint tcp_flowing;
-	gulong tcp_gate_probe_id;
-	GstElement *tcp_in_q;
 	GstElement *tcp_sink;
+	GstElement *output_pipe;
 	GstElement *pipe;
 	GMutex lock;
 
@@ -1942,7 +1940,6 @@ static void hub_branch_error_cb(gst_master_branch_t *master_branch, const char *
 		branch->master_branch = NULL;
 	}
 	branch->active = false;
-	g_atomic_int_set(&branch->tcp_flowing, 0);
 	g_mutex_unlock(&branch->lock);
 
 	if (to_drop)
@@ -2087,14 +2084,66 @@ static void destroy_rtsp_server_unlocked(struct gst_hub_server_entry *entry)
 	bfree(entry);
 }
 
-static GstPadProbeReturn tcp_gate_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+static gst_master_branch_t *attach_proxy_sink_branch(
+	gst_master_pipeline_t *pipeline, struct gst_hub_branch *branch)
 {
-	UNUSED_PARAMETER(pad);
-	UNUSED_PARAMETER(info);
-	struct gst_hub_branch *branch = (struct gst_hub_branch *)user_data;
-	if (!branch || !g_atomic_int_get(&branch->tcp_flowing))
-		return GST_PAD_PROBE_DROP;
-	return GST_PAD_PROBE_OK;
+	GError *error = NULL;
+	GstElement *proxy_bin = gst_parse_bin_from_description(
+		"queue name=hub_proxy_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+		"proxysink name=hub_proxy_sink",
+		TRUE, &error);
+	if (!proxy_bin) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to create proxy sink branch '%s': %s",
+			branch->name, error ? error->message : "unknown error");
+		g_clear_error(&error);
+		return NULL;
+	}
+
+	branch->proxy_sink = gst_bin_get_by_name_recurse_up(GST_BIN(proxy_bin), "hub_proxy_sink");
+	if (!branch->proxy_sink) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Proxy branch '%s' has no proxysink element", branch->name);
+		gst_object_unref(proxy_bin);
+		return NULL;
+	}
+
+	gst_master_branch_t *master_branch =
+		gst_master_pipeline_attach_branch_deferred_with_error_cb(
+			pipeline, proxy_bin, branch->name, true,
+			hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
+	gst_object_unref(proxy_bin);
+	if (!master_branch) {
+		g_clear_object(&branch->proxy_sink);
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach proxy branch '%s' to master tee",
+			branch->name);
+	}
+	return master_branch;
+}
+
+static GstElement *create_proxy_output_pipeline(
+	const char *launch, GstElement *proxy_sink, const char *name)
+{
+	GError *error = NULL;
+	GstElement *output_pipe = gst_parse_launch(launch, &error);
+	if (error || !output_pipe) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse output pipeline '%s': %s",
+			name, error ? error->message : "unknown error");
+		g_clear_error(&error);
+		if (output_pipe)
+			gst_object_unref(output_pipe);
+		return NULL;
+	}
+
+	GstElement *proxy_src = gst_bin_get_by_name_recurse_up(GST_BIN(output_pipe), "hub_proxy_src");
+	if (!proxy_src) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Output pipeline '%s' has no hub_proxy_src",
+			name);
+		gst_object_unref(output_pipe);
+		return NULL;
+	}
+	g_object_set(proxy_src, "proxysink", proxy_sink, NULL);
+	gst_object_unref(proxy_src);
+
+	return output_pipe;
 }
 
 static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
@@ -2269,40 +2318,9 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->pipeline = gst_master_pipeline_ref(pipeline);
 	g_mutex_init(&branch->lock);
 
-	GError *proxy_error = NULL;
-	GstElement *proxy_bin = gst_parse_bin_from_description(
-		"queue name=rtsp_proxy_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
-		"proxysink name=rtsp_proxy_sink",
-		TRUE, &proxy_error);
-	if (!proxy_bin) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to create RTSP proxy sink branch: %s",
-			proxy_error ? proxy_error->message : "unknown error");
-		if (proxy_error) g_error_free(proxy_error);
-		gst_master_pipeline_unref(branch->pipeline);
-		branch->pipeline = NULL;
-		hub_branch_unref(branch);
-		g_mutex_unlock(&g_hub_mutex);
-		return NULL;
-	}
-	branch->proxy_sink = gst_bin_get_by_name_recurse_up(GST_BIN(proxy_bin), "rtsp_proxy_sink");
-	if (!branch->proxy_sink) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] RTSP proxy sink branch has no proxysink element");
-		gst_object_unref(proxy_bin);
-		gst_master_pipeline_unref(branch->pipeline);
-		branch->pipeline = NULL;
-		hub_branch_unref(branch);
-		g_mutex_unlock(&g_hub_mutex);
-		return NULL;
-	}
-
 	branch->active = true;
-	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch_with_error_cb(
-		pipeline, proxy_bin, branch->name, true,
-		hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
-	gst_object_unref(proxy_bin);
+	gst_master_branch_t *master_branch = attach_proxy_sink_branch(pipeline, branch);
 	if (!master_branch) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach RTSP proxysink branch '%s' to master pipeline",
-			branch->name);
 		gst_master_pipeline_unref(branch->pipeline);
 		branch->pipeline = NULL;
 		branch->active = false;
@@ -2443,87 +2461,95 @@ struct gst_hub_branch *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
 	const char *ei_frag = hub_errorignore_frag();
 	char *launch_str = NULL;
 	GError *err = NULL;
-	GstElement *bin = NULL;
 
 	if (custom_pipe_needs_decoder(user_pipe)) {
 		launch_str = g_strdup_printf(
+			"proxysrc name=hub_proxy_src ! "
 			"queue name=custom_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%s%s ! %s ! decodebin ! videoconvert ! %s",
 			ei_frag, caps_str, parser_str, user_pipe);
-		bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
 	} else {
 		launch_str = g_strdup_printf(
+			"proxysrc name=hub_proxy_src ! "
 			"queue name=custom_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%s%s ! %s",
 			ei_frag, caps_str, user_pipe);
-		bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
-		if (err || !bin) {
+		GstElement *test_pipe = gst_parse_launch(launch_str, &err);
+		if (err || !test_pipe) {
 			if (err) g_clear_error(&err);
-			if (bin) {
-				gst_object_unref(bin);
-				bin = NULL;
-			}
+			if (test_pipe)
+				gst_object_unref(test_pipe);
 			g_free(launch_str);
 			launch_str = g_strdup_printf(
+				"proxysrc name=hub_proxy_src ! "
 				"queue name=custom_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 				"%s%s ! %s ! decodebin ! videoconvert ! %s",
 				ei_frag, caps_str, parser_str, user_pipe);
-			bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
+		} else {
+			gst_object_unref(test_pipe);
 		}
 	}
-
-	if (err || !bin) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse custom branch bin '%s' (%s): %s",
-			name ? name : "Custom", launch_str ? launch_str : "", err ? err->message : "unknown error");
-		if (err) g_error_free(err);
-		if (bin) gst_object_unref(bin);
-		g_free(launch_str);
-		g_mutex_unlock(&g_hub_mutex);
-		return NULL;
-	}
-
-	gchar *bin_name = g_strdup_printf("hub_custom_bin_%d", g_atomic_int_add(&g_hub_branch_bin_seq, 1) + 1);
-	gst_element_set_name(bin, bin_name);
-	g_free(bin_name);
-	gst_object_ref_sink(bin);
 
 	struct gst_hub_branch *branch = bzalloc(sizeof(struct gst_hub_branch));
 	g_atomic_int_set(&branch->refcount, 1);
 	branch->name = bstrdup(name ? name : "Custom Pipeline");
 	branch->is_pipeline = true;
-	branch->pipeline = gst_master_pipeline_ref(pipeline);
 	branch->active = true;
+	branch->pipeline = gst_master_pipeline_ref(pipeline);
 	g_mutex_init(&branch->lock);
-
-	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch_with_error_cb(
-		pipeline, bin, branch->name, true,
-		hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
-	gst_object_unref(bin);
-	if (!master_branch) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach custom branch '%s' to hub_tee",
-			branch->name);
-		g_mutex_lock(&branch->lock);
-		branch->active = false;
-		gst_master_pipeline_t *pipe_to_unref = branch->pipeline;
+	branch->master_branch = attach_proxy_sink_branch(pipeline, branch);
+	if (!branch->master_branch) {
+		gst_master_pipeline_unref(branch->pipeline);
 		branch->pipeline = NULL;
-		g_mutex_unlock(&branch->lock);
-		if (pipe_to_unref) gst_master_pipeline_unref(pipe_to_unref);
+		branch->active = false;
 		hub_branch_unref(branch);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
 
-	g_mutex_lock(&branch->lock);
-	branch->master_branch = master_branch;
-	g_mutex_unlock(&branch->lock);
+	branch->output_pipe = create_proxy_output_pipeline(launch_str, branch->proxy_sink, branch->name);
+	if (!branch->output_pipe) {
+		gst_master_pipeline_detach_branch(pipeline, branch->master_branch);
+		branch->master_branch = NULL;
+		gst_object_unref(branch->proxy_sink);
+		branch->proxy_sink = NULL;
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		branch->active = false;
+		hub_branch_unref(branch);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+
+	GstStateChangeReturn state_ret = gst_element_set_state(branch->output_pipe, GST_STATE_PLAYING);
+	if (state_ret == GST_STATE_CHANGE_FAILURE) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to start custom output pipeline '%s'",
+			branch->name);
+		gst_element_set_state(branch->output_pipe, GST_STATE_NULL);
+		gst_object_unref(branch->output_pipe);
+		branch->output_pipe = NULL;
+		gst_master_pipeline_detach_branch(pipeline, branch->master_branch);
+		branch->master_branch = NULL;
+		gst_object_unref(branch->proxy_sink);
+		branch->proxy_sink = NULL;
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		branch->active = false;
+		hub_branch_unref(branch);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+
+	gst_master_pipeline_set_branch_active(pipeline, branch->master_branch, true);
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Custom pipeline branch '%s' is running independently: %s",
+		branch->name, launch_str);
+	g_free(launch_str);
 
 	branch->next = g_branches;
 	g_branches = branch;
-
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Custom branch '%s' attached to master hub_tee (%s)",
-		branch->name, launch_str);
-	g_free(launch_str);
 
 	g_mutex_unlock(&g_hub_mutex);
 	return branch;
@@ -2586,25 +2612,15 @@ static void tcp_client_added_cb(GstElement *sink, GObject *socket, gpointer user
 		g_mutex_unlock(&branch->lock);
 		return;
 	}
-
 	branch->client_count++;
 	int current_clients = branch->client_count;
-	bool first_client = (current_clients == 1);
-	if (first_client)
-		g_atomic_int_set(&branch->tcp_flowing, 1);
 	g_mutex_unlock(&branch->lock);
 
-	if (first_client) {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (clients=%d): scheduling activation of '%s' on hub_tee",
-			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
-			current_clients, branch->name ? branch->name : "TCP");
-		dispatch_tcp_branch_state_sync(branch);
-	} else {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (total clients=%d)",
-			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
-			current_clients);
-		dispatch_tcp_branch_state_sync(branch);
-	}
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client connected on %s:%s (clients=%d)",
+		branch->host ? branch->host : "0.0.0.0",
+		branch->service ? branch->service : "5000",
+		current_clients);
+	dispatch_tcp_branch_state_sync(branch);
 }
 
 static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status, gpointer user_data)
@@ -2620,31 +2636,25 @@ static void tcp_client_removed_cb(GstElement *sink, GObject *socket, gint status
 		g_mutex_unlock(&branch->lock);
 		return;
 	}
-
-	if (branch->client_count > 0) branch->client_count--;
+	if (branch->client_count > 0)
+		branch->client_count--;
 	int remaining = branch->client_count;
-	if (remaining == 0)
-		g_atomic_int_set(&branch->tcp_flowing, 0);
 	g_mutex_unlock(&branch->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP client disconnected on %s:%s (remaining=%d)",
-		branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
+		branch->host ? branch->host : "0.0.0.0",
+		branch->service ? branch->service : "5000",
 		remaining);
-
-	if (remaining == 0) {
-		blog(LOG_INFO, "[obs-gstreamer-rtspserver] All TCP clients disconnected on %s:%s: scheduling idle of '%s' on hub_tee",
-			branch->host ? branch->host : "0.0.0.0", branch->service ? branch->service : "5000",
-			branch->name ? branch->name : "TCP");
+	if (remaining == 0)
 		dispatch_tcp_branch_state_sync(branch);
-	}
 }
 
 struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
-                                            const char *name,
-                                            const char *host,
-                                            const char *service,
-                                            const char *encoder_type,
-                                            const char *format)
+                                             const char *name,
+                                             const char *host,
+                                             const char *service,
+                                             const char *encoder_type,
+                                             const char *format)
 {
 	if (!pipeline) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Cannot start TCP server branch '%s': master_pipe is NULL",
@@ -2663,7 +2673,6 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 			if (host_buf[0] != '\0') requested_host = host_buf;
 		}
 	}
-
 	int port_num = 5000;
 	if (service) {
 		const char *s = service;
@@ -2683,7 +2692,6 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	}
 	char port_str[16] = {0};
 	g_snprintf(port_str, sizeof(port_str), "%d", port_num);
-
 	const char *fmt = (format && format[0]) ? format : "gdp";
 
 	g_mutex_lock(&g_hub_mutex);
@@ -2694,7 +2702,8 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	}
 
 	for (struct gst_hub_branch *b = g_branches; b; b = b->next) {
-		if (b->active && b->is_tcp && g_strcmp0(b->service, port_str) == 0 &&
+		if (b->active && b->is_tcp &&
+		    g_strcmp0(b->service, port_str) == 0 &&
 		    (g_strcmp0(b->host, requested_host) == 0 ||
 		     g_strcmp0(b->host, "0.0.0.0") == 0 ||
 		     g_strcmp0(requested_host, "0.0.0.0") == 0)) {
@@ -2707,7 +2716,7 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 
 	const char *pipe_codec = gst_master_pipeline_get_codec(pipeline);
 	bool is_hevc = (pipe_codec && g_strcmp0(pipe_codec, "h265") == 0) ||
-	               (encoder_type && (strstr(encoder_type, "h265") != NULL || strstr(encoder_type, "hevc") != NULL));
+		(encoder_type && (strstr(encoder_type, "h265") || strstr(encoder_type, "hevc")));
 	const char *caps_str = is_hevc
 		? "video/x-h265, stream-format=byte-stream, alignment=au"
 		: "video/x-h264, stream-format=byte-stream, alignment=au";
@@ -2715,58 +2724,20 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	char *launch_str = NULL;
 	if (g_strcmp0(fmt, "raw") == 0) {
 		launch_str = g_strdup_printf(
-			"queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+			"proxysrc name=hub_proxy_src ! queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%s%s ! tcpserversink name=tcp_sink async=false",
 			ei_frag, caps_str);
 	} else if (g_strcmp0(fmt, "mpegts") == 0) {
 		launch_str = g_strdup_printf(
-			"queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+			"proxysrc name=hub_proxy_src ! queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%s%s ! mpegtsmux alignment=7 ! tcpserversink name=tcp_sink async=false",
 			ei_frag, caps_str);
 	} else {
 		launch_str = g_strdup_printf(
-			"queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+			"proxysrc name=hub_proxy_src ! queue name=tcp_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
 			"%s%s ! gdppay ! tcpserversink name=tcp_sink async=false",
 			ei_frag, caps_str);
 	}
-
-	GError *err = NULL;
-	GstElement *bin = gst_parse_bin_from_description(launch_str, TRUE, &err);
-	if (err || !bin) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse TCP server bin '%s' (%s): %s",
-			name ? name : "TCP Server", launch_str ? launch_str : "", err ? err->message : "unknown error");
-		if (err) g_error_free(err);
-		if (bin) gst_object_unref(bin);
-		g_free(launch_str);
-		g_mutex_unlock(&g_hub_mutex);
-		return NULL;
-	}
-
-	gchar *bin_name = g_strdup_printf("hub_tcp_bin_%d", g_atomic_int_add(&g_hub_branch_bin_seq, 1) + 1);
-	gst_element_set_name(bin, bin_name);
-	g_free(bin_name);
-
-	GstElement *tcp_in_q = gst_bin_get_by_name(GST_BIN(bin), "tcp_in_q");
-	GstElement *tcp_sink = gst_bin_get_by_name(GST_BIN(bin), "tcp_sink");
-	if (!tcp_in_q || !tcp_sink) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server bin '%s' missing tcp_in_q or tcp_sink element",
-			name ? name : "TCP Server");
-		if (tcp_in_q) gst_object_unref(tcp_in_q);
-		if (tcp_sink) gst_object_unref(tcp_sink);
-		gst_object_ref_sink(bin);
-		gst_object_unref(bin);
-		g_free(launch_str);
-		g_mutex_unlock(&g_hub_mutex);
-		return NULL;
-	}
-
-	g_object_set(tcp_sink,
-		"host", requested_host,
-		"port", port_num,
-		"sync", FALSE,
-		NULL);
-	gst_util_set_object_arg(G_OBJECT(tcp_sink), "sync-method", "latest-keyframe");
-	gst_util_set_object_arg(G_OBJECT(tcp_sink), "recover-policy", "latest-keyframe");
 
 	struct gst_hub_branch *branch = bzalloc(sizeof(struct gst_hub_branch));
 	g_atomic_int_set(&branch->refcount, 1);
@@ -2776,74 +2747,88 @@ struct gst_hub_branch *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->is_pipeline = true;
 	branch->is_tcp = true;
 	branch->pipeline = gst_master_pipeline_ref(pipeline);
-	branch->tcp_in_q = tcp_in_q;
-	branch->tcp_sink = tcp_sink;
 	branch->active = true;
-	g_atomic_int_set(&branch->tcp_flowing, 0);
 	g_mutex_init(&branch->lock);
 
-	GstPad *q_sink = gst_element_get_static_pad(tcp_in_q, "sink");
-	if (q_sink) {
-		branch->tcp_gate_probe_id = gst_pad_add_probe(
-			q_sink, GST_PAD_PROBE_TYPE_BUFFER, tcp_gate_probe,
-			hub_branch_ref(branch), (GDestroyNotify)hub_branch_unref);
-		gst_object_unref(q_sink);
-	}
-
-	g_signal_connect_data(tcp_sink, "client-added", G_CALLBACK(tcp_client_added_cb),
-		hub_branch_ref(branch), hub_branch_closure_unref, 0);
-	g_signal_connect_data(tcp_sink, "client-removed", G_CALLBACK(tcp_client_removed_cb),
-		hub_branch_ref(branch), hub_branch_closure_unref, 0);
-
-	gst_object_ref_sink(bin);
-
-	/* Attach with deferred activation so startup does not bounce PAUSED -> PLAYING -> PAUSED before any client connects */
-	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch_deferred_with_error_cb(
-		pipeline, bin, branch->name, true,
-		hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
-	gst_object_unref(bin);
-	if (!master_branch) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP server branch '%s' failed to attach to hub_tee",
-			branch->name);
-		g_mutex_lock(&branch->lock);
-		branch->active = false;
-		gst_master_pipeline_t *pipe_to_unref = branch->pipeline;
+	branch->master_branch = attach_proxy_sink_branch(pipeline, branch);
+	if (!branch->master_branch) {
+		gst_master_pipeline_unref(branch->pipeline);
 		branch->pipeline = NULL;
-		g_mutex_unlock(&branch->lock);
-		if (pipe_to_unref) gst_master_pipeline_unref(pipe_to_unref);
-		if (branch->tcp_gate_probe_id && branch->tcp_in_q) {
-			GstPad *pad = gst_element_get_static_pad(branch->tcp_in_q, "sink");
-			if (pad) {
-				gst_pad_remove_probe(pad, branch->tcp_gate_probe_id);
-				gst_object_unref(pad);
-			}
-			branch->tcp_gate_probe_id = 0;
-		}
-		g_signal_handlers_disconnect_by_data(branch->tcp_sink, branch);
-		gst_object_unref(branch->tcp_sink);
-		gst_object_unref(branch->tcp_in_q);
+		branch->active = false;
 		hub_branch_unref(branch);
 		g_free(launch_str);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
-
-	g_mutex_lock(&branch->lock);
-	branch->master_branch = master_branch;
-	bool has_clients = (branch->client_count > 0);
-	g_mutex_unlock(&branch->lock);
-
-	if (has_clients) {
-		dispatch_tcp_branch_state_sync(branch);
+	branch->output_pipe = create_proxy_output_pipeline(launch_str, branch->proxy_sink, branch->name);
+	if (!branch->output_pipe) {
+		gst_master_pipeline_detach_branch(pipeline, branch->master_branch);
+		branch->master_branch = NULL;
+		gst_object_unref(branch->proxy_sink);
+		branch->proxy_sink = NULL;
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		branch->active = false;
+		hub_branch_unref(branch);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
 	}
+	branch->tcp_sink = gst_bin_get_by_name_recurse_up(GST_BIN(branch->output_pipe), "tcp_sink");
+	if (!branch->tcp_sink) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] TCP output pipeline '%s' has no tcpserversink",
+			branch->name);
+		gst_element_set_state(branch->output_pipe, GST_STATE_NULL);
+		gst_object_unref(branch->output_pipe);
+		branch->output_pipe = NULL;
+		gst_master_pipeline_detach_branch(pipeline, branch->master_branch);
+		branch->master_branch = NULL;
+		gst_object_unref(branch->proxy_sink);
+		branch->proxy_sink = NULL;
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		branch->active = false;
+		hub_branch_unref(branch);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+	g_object_set(branch->tcp_sink, "host", requested_host, "port", port_num, "sync", FALSE, NULL);
+	gst_util_set_object_arg(G_OBJECT(branch->tcp_sink), "sync-method", "latest-keyframe");
+	gst_util_set_object_arg(G_OBJECT(branch->tcp_sink), "recover-policy", "latest-keyframe");
+	g_signal_connect_data(branch->tcp_sink, "client-added", G_CALLBACK(tcp_client_added_cb),
+		hub_branch_ref(branch), hub_branch_closure_unref, 0);
+	g_signal_connect_data(branch->tcp_sink, "client-removed", G_CALLBACK(tcp_client_removed_cb),
+		hub_branch_ref(branch), hub_branch_closure_unref, 0);
 
+	GstStateChangeReturn state_ret = gst_element_set_state(branch->output_pipe, GST_STATE_PLAYING);
+	if (state_ret == GST_STATE_CHANGE_FAILURE) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to start TCP output pipeline '%s'",
+			branch->name);
+		g_signal_handlers_disconnect_by_data(branch->tcp_sink, branch);
+		gst_object_unref(branch->tcp_sink);
+		branch->tcp_sink = NULL;
+		gst_element_set_state(branch->output_pipe, GST_STATE_NULL);
+		gst_object_unref(branch->output_pipe);
+		branch->output_pipe = NULL;
+		gst_master_pipeline_detach_branch(pipeline, branch->master_branch);
+		branch->master_branch = NULL;
+		gst_object_unref(branch->proxy_sink);
+		branch->proxy_sink = NULL;
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		branch->active = false;
+		hub_branch_unref(branch);
+		g_free(launch_str);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
 	branch->next = g_branches;
 	g_branches = branch;
-
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP server branch '%s' listening on tcp://%s:%s (format=%s, codec=%s, single pipeline hub_tee): %s",
-		branch->name, requested_host, port_str, fmt, is_hevc ? "h265" : "h264", launch_str);
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] TCP server branch '%s' listening independently on tcp://%s:%s (format=%s, codec=%s): %s",
+		branch->name, requested_host, port_str, fmt,
+		is_hevc ? "h265" : "h264", launch_str);
 	g_free(launch_str);
-
 	g_mutex_unlock(&g_hub_mutex);
 	return branch;
 }
@@ -2989,7 +2974,8 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 	gst_object_unref(proxy_sink);
 	gst_object_unref(media_element);
 
-	if (branch->media != media) {
+	bool new_media = (branch->media != media);
+	if (new_media) {
 		if (branch->media) {
 			g_signal_handlers_disconnect_by_data(branch->media, branch);
 			gst_object_unref(branch->media);
@@ -3000,13 +2986,20 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 			hub_branch_ref(branch), hub_branch_closure_unref, 0);
 	}
 	int current_clients = branch->client_count;
+	gst_master_branch_t *master_branch = new_media && branch->master_branch
+		? gst_master_branch_ref(branch->master_branch)
+		: NULL;
 	g_mutex_unlock(&branch->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP media configured on %s%s (active_media=%d, proxysink/proxysrc handoff)",
 		branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
 		current_clients);
 
-	gst_master_pipeline_request_keyframe(pipeline);
+	if (master_branch) {
+		gst_master_pipeline_set_branch_active(pipeline, master_branch, true);
+		gst_master_branch_unref(master_branch);
+		gst_master_pipeline_request_keyframe(pipeline);
+	}
 	gst_master_pipeline_unref(pipeline);
 }
 
@@ -3041,7 +3034,19 @@ static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
 	g_signal_handlers_disconnect_by_data(branch->media, branch);
 	gst_object_unref(branch->media);
 	branch->media = NULL;
+	gst_master_pipeline_t *pipeline = branch->pipeline
+		? gst_master_pipeline_ref(branch->pipeline)
+		: NULL;
+	gst_master_branch_t *master_branch = branch->master_branch
+		? gst_master_branch_ref(branch->master_branch)
+		: NULL;
 	g_mutex_unlock(&branch->lock);
+	if (pipeline && master_branch)
+		gst_master_pipeline_set_branch_active(pipeline, master_branch, false);
+	if (master_branch)
+		gst_master_branch_unref(master_branch);
+	if (pipeline)
+		gst_master_pipeline_unref(pipeline);
 	rtsp_media_disconnect_proxy(media);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client disconnected on %s%s (remaining=%d)",
@@ -3139,8 +3144,6 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	g_mutex_lock(&branch->lock);
 	branch->active = false;
 	branch->client_count = 0;
-	g_atomic_int_set(&branch->tcp_flowing, 0);
-
 	gst_master_branch_t *master_branch = branch->master_branch;
 	branch->master_branch = NULL;
 	gst_master_pipeline_t *pipeline = branch->pipeline;
@@ -3148,12 +3151,10 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	GstElement *proxy_sink_to_unref = branch->proxy_sink;
 	branch->proxy_sink = NULL;
 
-	gulong gate_probe_id = branch->tcp_gate_probe_id;
-	branch->tcp_gate_probe_id = 0;
-	GstElement *tcp_in_q_to_unref = branch->tcp_in_q;
-	branch->tcp_in_q = NULL;
 	GstElement *tcp_sink_to_unref = branch->tcp_sink;
 	branch->tcp_sink = NULL;
+	GstElement *output_pipe_to_stop = branch->output_pipe;
+	branch->output_pipe = NULL;
 
 	GstElement *pipe_to_stop = branch->pipe;
 	branch->pipe = NULL;
@@ -3208,17 +3209,14 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 		destroy_rtsp_server_unlocked(server_to_destroy);
 	}
 
-	if (gate_probe_id && tcp_in_q_to_unref) {
-		GstPad *pad = gst_element_get_static_pad(tcp_in_q_to_unref, "sink");
-		if (pad) {
-			gst_pad_remove_probe(pad, gate_probe_id);
-			gst_object_unref(pad);
-		}
-	}
-
 	if (tcp_sink_to_unref) {
 		g_signal_handlers_disconnect_by_data(tcp_sink_to_unref, branch);
 		gst_object_unref(tcp_sink_to_unref);
+	}
+
+	if (output_pipe_to_stop) {
+		gst_element_set_state(output_pipe_to_stop, GST_STATE_NULL);
+		gst_object_unref(output_pipe_to_stop);
 	}
 
 	if (master_branch) {
@@ -3228,10 +3226,6 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 		gst_object_unref(proxy_sink_to_unref);
 	if (pipeline) {
 		gst_master_pipeline_unref(pipeline);
-	}
-
-	if (tcp_in_q_to_unref) {
-		gst_object_unref(tcp_in_q_to_unref);
 	}
 
 	if (pipe_to_stop) {

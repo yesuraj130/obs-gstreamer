@@ -53,14 +53,13 @@ struct gstreamer_webrtc {
 	gst_master_branch_t *master_branch;
 
 	GstElement *pipe;
+	GstElement *proxy_sink;
 	GstElement *appsrc;
 	GstElement *whepsink;
 	gulong consumer_added_id;
 	gulong consumer_removed_id;
 	guint bus_watch_id;
 };
-
-static gint g_webrtc_bin_seq = 0;
 
 static struct gstreamer_webrtc *gstreamer_webrtc_ref(struct gstreamer_webrtc *webrtc)
 {
@@ -222,15 +221,20 @@ static void on_consumer_added(GstElement *sink, gchar *consumer_id,
 	}
 
 	gst_master_pipeline_t *mp_ref = NULL;
+	gst_master_branch_t *branch_ref = NULL;
 	guint viewers = 0;
+	bool first_viewer = false;
 	g_mutex_lock(&webrtc->lock);
 	if (webrtc->destroy_started) {
 		g_mutex_unlock(&webrtc->lock);
 		return;
 	}
 	viewers = ++webrtc->viewer_count;
+	first_viewer = (viewers == 1);
 	if (webrtc->master_pipe)
 		mp_ref = gst_master_pipeline_ref(webrtc->master_pipe);
+	if (first_viewer && webrtc->master_branch)
+		branch_ref = gst_master_branch_ref(webrtc->master_branch);
 	g_mutex_unlock(&webrtc->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-webrtc] '%s': viewer connected (%s, viewers=%u)",
@@ -239,9 +243,13 @@ static void on_consumer_added(GstElement *sink, gchar *consumer_id,
 	     viewers);
 
 	if (mp_ref) {
+		if (branch_ref)
+			gst_master_pipeline_set_branch_active(mp_ref, branch_ref, true);
 		gst_master_pipeline_request_keyframe(mp_ref);
 		gst_master_pipeline_unref(mp_ref);
 	}
+	if (branch_ref)
+		gst_master_branch_unref(branch_ref);
 }
 
 static void on_consumer_removed(GstElement *sink, gchar *consumer_id,
@@ -254,16 +262,28 @@ static void on_consumer_removed(GstElement *sink, gchar *consumer_id,
 		return;
 
 	guint viewers = 0;
+	gst_master_pipeline_t *mp_ref = NULL;
+	gst_master_branch_t *branch_ref = NULL;
 	g_mutex_lock(&webrtc->lock);
 	if (webrtc->viewer_count > 0)
 		webrtc->viewer_count--;
 	viewers = webrtc->viewer_count;
+	if (viewers == 0 && webrtc->master_pipe)
+		mp_ref = gst_master_pipeline_ref(webrtc->master_pipe);
+	if (viewers == 0 && webrtc->master_branch)
+		branch_ref = gst_master_branch_ref(webrtc->master_branch);
 	g_mutex_unlock(&webrtc->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-webrtc] '%s': viewer disconnected (%s, viewers=%u)",
 	     webrtc->name ? webrtc->name : "WebRTC",
 	     consumer_id ? consumer_id : "unknown",
 	     viewers);
+	if (mp_ref && branch_ref)
+		gst_master_pipeline_set_branch_active(mp_ref, branch_ref, false);
+	if (branch_ref)
+		gst_master_branch_unref(branch_ref);
+	if (mp_ref)
+		gst_master_pipeline_unref(mp_ref);
 }
 
 static gboolean bus_callback(GstBus *bus, GstMessage *message, gpointer user_data)
@@ -286,9 +306,22 @@ static gboolean bus_callback(GstBus *bus, GstMessage *message, gpointer user_dat
 			g_error_free(err);
 		g_free(debug);
 		if (webrtc) {
+			gst_master_pipeline_t *master_pipe = NULL;
+			gst_master_branch_t *master_branch = NULL;
 			g_mutex_lock(&webrtc->lock);
 			webrtc->active = false;
+			webrtc->viewer_count = 0;
+			if (webrtc->master_pipe)
+				master_pipe = gst_master_pipeline_ref(webrtc->master_pipe);
+			if (webrtc->master_branch)
+				master_branch = gst_master_branch_ref(webrtc->master_branch);
 			g_mutex_unlock(&webrtc->lock);
+			if (master_pipe && master_branch)
+				gst_master_pipeline_set_branch_active(master_pipe, master_branch, false);
+			if (master_branch)
+				gst_master_branch_unref(master_branch);
+			if (master_pipe)
+				gst_master_pipeline_unref(master_pipe);
 		}
 		break;
 	}
@@ -363,7 +396,7 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 	webrtc->turn_server = (turn_server && turn_server[0]) ? g_strdup(turn_server) : NULL;
 	webrtc->port = parse_port(http_port);
 	webrtc->master_pipe = gst_master_pipeline_ref(master_pipe);
-	webrtc->owns_pipeline = false;
+	webrtc->owns_pipeline = true;
 	webrtc->active = true;
 
 	const char *pipe_codec = gst_master_pipeline_get_codec(master_pipe);
@@ -374,6 +407,7 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 		? "errorignore ignore-error=true ignore-notlinked=true ignore-eos=true ! "
 		: "";
 	gchar *launch = g_strdup_printf(
+		"proxysrc name=hub_proxy_src ! "
 		"queue name=webrtc_in_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 "
 		"! %svideo/x-%s, stream-format=byte-stream, alignment=au "
 		"! whepserversink name=whepsink",
@@ -381,28 +415,56 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 		webrtc->is_h265 ? "h265" : "h264");
 
 	GError *err = NULL;
-	webrtc->pipe = gst_parse_bin_from_description(launch, TRUE, &err);
+	webrtc->pipe = gst_parse_launch(launch, &err);
 	g_free(launch);
 	if (err || !webrtc->pipe) {
-		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to create WHEP branch bin for '%s': %s",
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to create WHEP output pipeline for '%s': %s",
 		     webrtc->name, err ? err->message : "unknown error");
-		if (err)
-			g_error_free(err);
+		g_clear_error(&err);
+		if (webrtc->pipe) {
+			gst_object_unref(webrtc->pipe);
+			webrtc->pipe = NULL;
+		}
 		gstreamer_webrtc_destroy(webrtc);
 		return NULL;
 	}
-
-	gchar *bin_name = g_strdup_printf("hub_whep_bin_%d", g_atomic_int_add(&g_webrtc_bin_seq, 1) + 1);
-	gst_element_set_name(webrtc->pipe, bin_name);
-	g_free(bin_name);
-	gst_object_ref_sink(webrtc->pipe);
 
 	webrtc->whepsink = gst_bin_get_by_name(GST_BIN(webrtc->pipe), "whepsink");
-	if (!webrtc->whepsink) {
-		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to locate whepserversink in branch '%s'", webrtc->name);
+	GstElement *proxy_src = gst_bin_get_by_name(GST_BIN(webrtc->pipe), "hub_proxy_src");
+	if (!webrtc->whepsink || !proxy_src) {
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] WHEP output pipeline '%s' is missing whepserversink or proxysrc",
+		     webrtc->name);
+		if (proxy_src)
+			gst_object_unref(proxy_src);
 		gstreamer_webrtc_destroy(webrtc);
 		return NULL;
 	}
+
+	GstElement *proxy_bin = gst_parse_bin_from_description(
+		"queue name=webrtc_proxy_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+		"proxysink name=webrtc_proxy_sink",
+		TRUE, &err);
+	if (err || !proxy_bin) {
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to create WHEP master proxy branch '%s': %s",
+		     webrtc->name, err ? err->message : "unknown error");
+		g_clear_error(&err);
+		if (proxy_bin)
+			gst_object_unref(proxy_bin);
+		gst_object_unref(proxy_src);
+		gstreamer_webrtc_destroy(webrtc);
+		return NULL;
+	}
+	webrtc->proxy_sink = gst_bin_get_by_name_recurse_up(GST_BIN(proxy_bin), "webrtc_proxy_sink");
+	if (!webrtc->proxy_sink) {
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] WHEP master proxy branch '%s' has no proxysink",
+		     webrtc->name);
+		gst_object_unref(proxy_bin);
+		gst_object_unref(proxy_src);
+		gstreamer_webrtc_destroy(webrtc);
+		return NULL;
+	}
+	g_object_set(proxy_src, "proxysink", webrtc->proxy_sink, NULL);
+	gst_object_unref(proxy_src);
 
 	configure_whep_sink(webrtc, webrtc->whepsink, webrtc->stun_server, webrtc->turn_server);
 
@@ -415,11 +477,12 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 		G_CALLBACK(on_consumer_removed),
 		gstreamer_webrtc_ref(webrtc), gstreamer_webrtc_closure_unref, 0);
 
-	gst_master_branch_t *branch = gst_master_pipeline_attach_branch_with_error_cb(
-		master_pipe, webrtc->pipe, webrtc->name, true,
+	gst_master_branch_t *branch = gst_master_pipeline_attach_branch_deferred_with_error_cb(
+		master_pipe, proxy_bin, webrtc->name, true,
 		webrtc_branch_error_cb, gstreamer_webrtc_ref(webrtc), gstreamer_webrtc_unref);
+	gst_object_unref(proxy_bin);
 	if (!branch) {
-		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to attach WHEP branch '%s' to master pipeline",
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to attach WHEP proxy branch '%s' to master pipeline",
 		     webrtc->name);
 		gstreamer_webrtc_destroy(webrtc);
 		return NULL;
@@ -428,6 +491,15 @@ struct gstreamer_webrtc *gst_webrtc_branch_start(gst_master_pipeline_t *master_p
 	g_mutex_lock(&webrtc->lock);
 	webrtc->master_branch = branch;
 	g_mutex_unlock(&webrtc->lock);
+
+	GstBus *bus = gst_element_get_bus(webrtc->pipe);
+	webrtc->bus_watch_id = gst_bus_add_watch(bus, bus_callback, webrtc);
+	gst_object_unref(bus);
+	if (gst_element_set_state(webrtc->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+		blog(LOG_ERROR, "[obs-gstreamer-webrtc] Failed to start WHEP output pipeline '%s'", webrtc->name);
+		gstreamer_webrtc_destroy(webrtc);
+		return NULL;
+	}
 
 	blog(LOG_INFO, "[obs-gstreamer-webrtc] WHEP branch '%s' ready at http://<host>:%d%s (rswebrtc whepserversink, codec=%s)",
 	     webrtc->name, webrtc->port, DEFAULT_WHEP_PATH,
@@ -542,12 +614,15 @@ void gstreamer_webrtc_destroy(struct gstreamer_webrtc *webrtc)
 	}
 	webrtc->destroy_started = true;
 	webrtc->active = false;
+	webrtc->viewer_count = 0;
 	gst_master_branch_t *branch_to_detach = webrtc->master_branch;
 	webrtc->master_branch = NULL;
 	gst_master_pipeline_t *master_pipe = webrtc->master_pipe;
 	webrtc->master_pipe = NULL;
 	GstElement *whepsink = webrtc->whepsink;
 	webrtc->whepsink = NULL;
+	GstElement *proxy_sink = webrtc->proxy_sink;
+	webrtc->proxy_sink = NULL;
 	gulong added_id = webrtc->consumer_added_id;
 	webrtc->consumer_added_id = 0;
 	gulong removed_id = webrtc->consumer_removed_id;
@@ -570,16 +645,17 @@ void gstreamer_webrtc_destroy(struct gstreamer_webrtc *webrtc)
 			g_signal_handler_disconnect(whepsink, removed_id);
 	}
 
-	if (branch_to_detach && master_pipe)
-		gst_master_pipeline_detach_branch(master_pipe, branch_to_detach);
-
 	if (pipe) {
 		if (webrtc->owns_pipeline)
 			gst_element_set_state(pipe, GST_STATE_NULL);
 		gst_object_unref(pipe);
 	}
 
+	if (branch_to_detach && master_pipe)
+		gst_master_pipeline_detach_branch(master_pipe, branch_to_detach);
+
 	g_clear_object(&whepsink);
+	g_clear_object(&proxy_sink);
 	g_clear_object(&appsrc);
 	if (master_pipe)
 		gst_master_pipeline_unref(master_pipe);
