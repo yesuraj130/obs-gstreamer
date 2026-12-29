@@ -863,6 +863,8 @@ static void hub_rtsp_media_on_prepared(HubRTSPMedia *self, const char *reason)
 	char *bname = bstrdup(self->branch_name ? self->branch_name : "RTSP");
 	g_mutex_unlock(&self->lock);
 
+	hub_rtsp_media_disconnect_element_added(self);
+
 	if (src) {
 		g_source_destroy(src);
 		g_source_unref(src);
@@ -1419,15 +1421,13 @@ static gboolean hub_rtsp_media_prepare(GstRTSPMedia *media, GstRTSPThread *threa
 	}
 
 	gboolean ret = GST_RTSP_MEDIA_CLASS(hub_rtsp_media_parent_class)->prepare(media, thread);
-	hub_rtsp_media_disconnect_element_added(self);
-	GstRTSPMediaStatus status = gst_rtsp_media_get_status(media);
+	/* The parent schedules start_prepare() asynchronously. Do not query status
+	 * here: gst_rtsp_media_get_status() waits for that work while the outer
+	 * prepare call still holds the media state lock until this returns. */
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_prepare: exit (branch='%s', ret=%d)",
+		bname ? bname : "RTSP", (int)ret);
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_prepare: exit (branch='%s', ret=%d, status=%d)",
-		bname ? bname : "RTSP",
-		(int)ret,
-		(int)status);
-
-	if (!ret || status == GST_RTSP_MEDIA_STATUS_ERROR || status == GST_RTSP_MEDIA_STATUS_UNPREPARED) {
+	if (!ret) {
 		gst_master_pipeline_t *cleanup_hub = hub_rtsp_media_cleanup_branch(self, media, true, false, "prepare_failed");
 		if (cleanup_hub) {
 			gst_master_pipeline_ensure_paused(cleanup_hub);
@@ -1591,9 +1591,10 @@ static GstElement *hub_rtsp_media_factory_create_element(GstRTSPMediaFactory *fa
 		bname ? bname : "RTSP");
 
 	GError *err = NULL;
-	/* Do NOT ghost unlinked src pads: ghosting pay0:src links it to an internal
-	 * proxy pad, causing gst_rtsp_media_create_stream() to abort with
-	 * assertion failed: (pad_link == GST_PAD_LINK_OK) in gst-rtsp-server. */
+	/* Keep the media element source-only while gst_rtsp_media_construct() collects
+	 * streams. A sink pad on this bin makes gst-rtsp-server insert an
+	 * appsrc/appsink loop-breaking bridge. The tee sink is exposed after stream
+	 * collection in hub_rtsp_media_factory_construct(). */
 	GstElement *bin = gst_parse_bin_from_description(launch, FALSE, &err);
 	if (err || !bin) {
 		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to parse RTSP branch bin '%s' (%s): %s",
@@ -1602,28 +1603,6 @@ static GstElement *hub_rtsp_media_factory_create_element(GstRTSPMediaFactory *fa
 			err ? err->message : "unknown error");
 		if (err) g_error_free(err);
 		if (bin) gst_object_unref(bin);
-		g_free(launch);
-		g_free(bname);
-		return NULL;
-	}
-
-	/* Expose only the unlinked sink pad so attach_or_link_branch() can link hub_tee -> bin:sink. */
-	GstPad *sink_target = gst_bin_find_unlinked_pad(GST_BIN(bin), GST_PAD_SINK);
-	if (!sink_target) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] RTSP branch bin '%s' has no unlinked sink pad (%s)",
-			bname ? bname : "RTSP", launch);
-		gst_object_unref(bin);
-		g_free(launch);
-		g_free(bname);
-		return NULL;
-	}
-	GstPad *ghost_sink = gst_ghost_pad_new("sink", sink_target);
-	gst_object_unref(sink_target);
-	if (!ghost_sink || !gst_element_add_pad(bin, ghost_sink)) {
-		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to add ghost sink pad to RTSP branch bin '%s'",
-			bname ? bname : "RTSP");
-		if (ghost_sink) gst_object_unref(ghost_sink);
-		gst_object_unref(bin);
 		g_free(launch);
 		g_free(bname);
 		return NULL;
@@ -1708,6 +1687,36 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 		return NULL;
 	}
 
+	GstElement *media_element = gst_rtsp_media_get_element(media);
+	GstPad *sink_target = media_element
+		? gst_bin_find_unlinked_pad(GST_BIN(media_element), GST_PAD_SINK)
+		: NULL;
+	GstPad *ghost_sink = sink_target ? gst_ghost_pad_new("sink", sink_target) : NULL;
+	if (sink_target) gst_object_unref(sink_target);
+	gboolean sink_added = media_element && ghost_sink &&
+		gst_element_add_pad(media_element, ghost_sink);
+	if (!sink_added) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to expose RTSP branch sink after stream collection (branch='%s')",
+			bname ? bname : "RTSP");
+		if (ghost_sink) gst_object_unref(ghost_sink);
+		GstElement *hub_pipe = gst_master_pipeline_ref_pipe(hub);
+		GstObject *parent = media_element
+			? gst_object_get_parent(GST_OBJECT(media_element))
+			: NULL;
+		if (hub_pipe && parent == GST_OBJECT(hub_pipe)) {
+			gst_element_set_state(media_element, GST_STATE_NULL);
+			if (!gst_bin_remove(GST_BIN(hub_pipe), media_element))
+				blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to remove unconfigured RTSP media element from hub pipeline");
+		}
+		if (parent) gst_object_unref(parent);
+		if (hub_pipe) gst_object_unref(hub_pipe);
+		if (media_element) gst_object_unref(media_element);
+		gst_master_pipeline_unref(hub);
+		g_free(bname);
+		g_object_unref(media);
+		return NULL;
+	}
+
 	HubRTSPMedia *hub_media = HUB_RTSP_MEDIA(media);
 	g_mutex_lock(&hub_media->lock);
 	if (hub_media->hub)
@@ -1716,8 +1725,8 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 	bfree(hub_media->branch_name);
 	hub_media->branch_name = bstrdup(bname ? bname : "RTSP");
 	g_clear_object(&hub_media->branch_bin);
-	hub_media->branch_bin = gst_rtsp_media_get_element(media);
-	GstElement *branch_bin = hub_media->branch_bin ? gst_object_ref(hub_media->branch_bin) : NULL;
+	hub_media->branch_bin = media_element;
+	GstElement *branch_bin = gst_object_ref(media_element);
 	g_mutex_unlock(&hub_media->lock);
 	g_free(bname);
 
