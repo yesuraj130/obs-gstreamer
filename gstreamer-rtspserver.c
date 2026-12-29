@@ -1,9 +1,8 @@
 /*
- * obs-gstreamer: Unified Single-Pipeline Output Branches (RTSP, TCP, Custom)
+ * obs-gstreamer: RTSP and other output branches from the master pipeline
  *
- * All outputs attach directly to the master pipeline's hub_tee so every output
- * shares the exact same GstPipeline, monotonic GstClock, and base_time with
- * no appsink/appsrc bridge or manual PTS rebasing.
+ * RTSP uses proxysink/proxysrc to isolate the RTSP media pipeline lifecycle
+ * from the master pipeline. TCP and custom outputs attach directly to hub_tee.
  */
 
 #include "gstreamer-rtspserver.h"
@@ -15,9 +14,8 @@
 #include <stdio.h>
 #include <string.h>
 
-/* --------------------------------------------------------------------------
- * Custom GstRTSPMedia & GstRTSPMediaFactory sharing master hub->pipe
- * -------------------------------------------------------------------------- */
+/* Legacy shared-pipeline media subclass; the active RTSP path uses the stock
+ * media factory and a proxysink/proxysrc handoff below. */
 
 static gint g_hub_rtpbin_seq = 0;
 static gint g_hub_branch_bin_seq = 0;
@@ -1890,6 +1888,7 @@ struct gst_hub_branch {
 
 	gst_master_pipeline_t *pipeline;
 	gst_master_branch_t *master_branch;
+	GstElement *proxy_sink;
 
 	struct gst_hub_server_entry *server_entry;
 	GstRTSPMediaFactory *factory;
@@ -1914,6 +1913,8 @@ static void hub_branch_unref(gpointer data)
 		bfree(branch->host);
 		bfree(branch->service);
 		bfree(branch->mount_point);
+		if (branch->proxy_sink)
+			gst_object_unref(branch->proxy_sink);
 		g_mutex_clear(&branch->lock);
 		bfree(branch);
 	}
@@ -2111,16 +2112,10 @@ static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
 			"rtph264pay name=pay0 pt=96 config-interval=-1 aggregate-mode=zero-latency",
 			ei_frag);
 
-	if (!rtsp_pipeline || !rtsp_pipeline[0] ||
-	    (is_hevc && strstr(rtsp_pipeline, "rtph264pay") != NULL)) {
-		char *ret = bstrdup(default_desc);
-		g_free(default_desc);
-		return ret;
-	}
-	g_free(default_desc);
-
-	gchar *trimmed = g_strstrip(g_strdup(rtsp_pipeline));
-	if (trimmed[0] == '(') {
+	gchar *trimmed = rtsp_pipeline && rtsp_pipeline[0]
+		? g_strstrip(g_strdup(rtsp_pipeline))
+		: NULL;
+	if (trimmed && trimmed[0] == '(') {
 		size_t len = strlen(trimmed);
 		if (len >= 2 && trimmed[len - 1] == ')') {
 			trimmed[len - 1] = '\0';
@@ -2129,6 +2124,28 @@ static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
 			trimmed = inner;
 		}
 	}
+
+	gchar *lower = trimmed ? g_ascii_strdown(trimmed, -1) : NULL;
+	bool has_source_element = lower &&
+		(strstr(lower, "appsrc") != NULL || strstr(lower, "proxysrc") != NULL);
+	bool incompatible_codec = lower &&
+		((is_hevc && strstr(lower, "rtph264pay") != NULL) ||
+		 (!is_hevc && strstr(lower, "rtph265pay") != NULL));
+	if (!trimmed || !trimmed[0] || has_source_element || incompatible_codec) {
+		if (has_source_element)
+			blog(LOG_WARNING, "[obs-gstreamer-rtspserver] RTSP custom pipeline contains an input source; using the master encoded-stream payloader chain instead");
+		else if (incompatible_codec)
+			blog(LOG_WARNING, "[obs-gstreamer-rtspserver] RTSP custom pipeline payloader does not match the master codec; using the default payloader chain");
+		g_free(lower);
+		g_free(trimmed);
+		gchar *launch = g_strdup_printf("( proxysrc name=rtsp_proxy_src ! %s )", default_desc);
+		char *ret = bstrdup(launch);
+		g_free(launch);
+		g_free(default_desc);
+		return ret;
+	}
+	g_free(default_desc);
+	g_free(lower);
 
 	char *result = NULL;
 	bool starts_with_queue = g_str_has_prefix(trimmed, "queue") &&
@@ -2161,8 +2178,12 @@ static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
 		result = bstrdup(joined);
 		g_free(joined);
 	}
+	gchar *wrapped = g_strdup_printf("( proxysrc name=rtsp_proxy_src ! %s )", result);
+	char *launch = bstrdup(wrapped);
+	g_free(wrapped);
+	bfree(result);
 	g_free(trimmed);
-	return result;
+	return launch;
 }
 
 struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
@@ -2224,11 +2245,17 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 		}
 	}
 
-	struct gst_hub_server_entry *server_entry = get_or_create_rtsp_server(requested_service);
-	if (!server_entry) {
+	GstElementFactory *proxy_sink_factory = gst_element_factory_find("proxysink");
+	GstElementFactory *proxy_src_factory = gst_element_factory_find("proxysrc");
+	if (!proxy_sink_factory || !proxy_src_factory) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] RTSP proxy handoff requires the GStreamer proxy plugin (proxysink/proxysrc)");
+		if (proxy_sink_factory) gst_object_unref(proxy_sink_factory);
+		if (proxy_src_factory) gst_object_unref(proxy_src_factory);
 		g_mutex_unlock(&g_hub_mutex);
 		return NULL;
 	}
+	gst_object_unref(proxy_sink_factory);
+	gst_object_unref(proxy_src_factory);
 
 	const char *pipe_codec = gst_master_pipeline_get_codec(pipeline);
 	bool is_hevc = (pipe_codec && g_strcmp0(pipe_codec, "h265") == 0) ||
@@ -2240,17 +2267,89 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->service = bstrdup(requested_service);
 	branch->mount_point = bstrdup(requested_mount);
 	branch->pipeline = gst_master_pipeline_ref(pipeline);
-	branch->server_entry = server_entry;
 	g_mutex_init(&branch->lock);
 
-	HubRTSPMediaFactory *hub_factory = g_object_new(HUB_TYPE_RTSP_MEDIA_FACTORY, NULL);
-	g_mutex_lock(&hub_factory->lock);
-	hub_factory->hub = gst_master_pipeline_ref(pipeline);
-	hub_factory->branch_name = bstrdup(branch->name);
-	hub_factory->launch_str = build_rtsp_branch_desc(rtsp_pipeline, is_hevc);
-	g_mutex_unlock(&hub_factory->lock);
+	GError *proxy_error = NULL;
+	GstElement *proxy_bin = gst_parse_bin_from_description(
+		"queue name=rtsp_proxy_q leaky=downstream max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! "
+		"proxysink name=rtsp_proxy_sink",
+		TRUE, &proxy_error);
+	if (!proxy_bin) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to create RTSP proxy sink branch: %s",
+			proxy_error ? proxy_error->message : "unknown error");
+		if (proxy_error) g_error_free(proxy_error);
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		hub_branch_unref(branch);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+	branch->proxy_sink = gst_bin_get_by_name_recurse_up(GST_BIN(proxy_bin), "rtsp_proxy_sink");
+	if (!branch->proxy_sink) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] RTSP proxy sink branch has no proxysink element");
+		gst_object_unref(proxy_bin);
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		hub_branch_unref(branch);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
 
-	GstRTSPMediaFactory *factory = GST_RTSP_MEDIA_FACTORY(hub_factory);
+	branch->active = true;
+	gst_master_branch_t *master_branch = gst_master_pipeline_attach_branch_with_error_cb(
+		pipeline, proxy_bin, branch->name, true,
+		hub_branch_error_cb, hub_branch_ref(branch), hub_branch_unref);
+	gst_object_unref(proxy_bin);
+	if (!master_branch) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to attach RTSP proxysink branch '%s' to master pipeline",
+			branch->name);
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		branch->active = false;
+		hub_branch_unref(branch);
+		g_mutex_unlock(&g_hub_mutex);
+		return NULL;
+	}
+	g_mutex_lock(&branch->lock);
+	branch->master_branch = master_branch;
+	g_mutex_unlock(&branch->lock);
+
+	struct gst_hub_server_entry *server_entry = get_or_create_rtsp_server(requested_service);
+	if (!server_entry) {
+		g_mutex_lock(&branch->lock);
+		gst_master_branch_t *to_detach = branch->master_branch;
+		branch->master_branch = NULL;
+		branch->active = false;
+		g_mutex_unlock(&branch->lock);
+		g_mutex_unlock(&g_hub_mutex);
+		gst_master_pipeline_detach_branch(pipeline, to_detach);
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		hub_branch_unref(branch);
+		return NULL;
+	}
+	branch->server_entry = server_entry;
+
+	GstRTSPMediaFactory *factory = gst_rtsp_media_factory_new();
+	if (!factory) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to create standard RTSP media factory");
+		struct gst_hub_server_entry *server_to_destroy = detach_rtsp_server_locked(server_entry);
+		branch->server_entry = NULL;
+		g_mutex_lock(&branch->lock);
+		gst_master_branch_t *to_detach = branch->master_branch;
+		branch->master_branch = NULL;
+		branch->active = false;
+		g_mutex_unlock(&branch->lock);
+		g_mutex_unlock(&g_hub_mutex);
+		gst_master_pipeline_detach_branch(pipeline, to_detach);
+		gst_master_pipeline_unref(branch->pipeline);
+		branch->pipeline = NULL;
+		hub_branch_unref(branch);
+		if (server_to_destroy) destroy_rtsp_server_unlocked(server_to_destroy);
+		return NULL;
+	}
+	char *launch_str = build_rtsp_branch_desc(rtsp_pipeline, is_hevc);
+	gst_rtsp_media_factory_set_launch(factory, launch_str);
 	gst_rtsp_media_factory_set_shared(factory, TRUE);
 	gst_rtsp_media_factory_set_suspend_mode(factory, GST_RTSP_SUSPEND_MODE_NONE);
 	gst_rtsp_media_factory_set_stop_on_disconnect(factory, TRUE);
@@ -2278,10 +2377,11 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	branch->next = g_branches;
 	g_branches = branch;
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Registered unified-pipeline RTSP mount '%s' (url=rtsp://0.0.0.0:%s%s, codec=%s): %s",
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] Registered RTSP mount '%s' (url=rtsp://0.0.0.0:%s%s, codec=%s) using standard media factory and proxysink/proxysrc: %s",
 		branch->name, branch->service, branch->mount_point,
-		is_hevc ? "h265" : "h264", hub_factory->launch_str);
+		is_hevc ? "h265" : "h264", launch_str);
 
+	bfree(launch_str);
 	g_mutex_unlock(&g_hub_mutex);
 	return branch;
 }
@@ -2837,10 +2937,57 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 	if (!branch) return;
 
 	g_mutex_lock(&branch->lock);
-	if (!branch->active) {
+	GstElement *proxy_sink = branch->active && branch->proxy_sink
+		? gst_object_ref(branch->proxy_sink)
+		: NULL;
+	gst_master_pipeline_t *pipeline = branch->active && branch->pipeline
+		? gst_master_pipeline_ref(branch->pipeline)
+		: NULL;
+	if (!proxy_sink || !pipeline) {
 		g_mutex_unlock(&branch->lock);
+		if (proxy_sink) gst_object_unref(proxy_sink);
+		if (pipeline) gst_master_pipeline_unref(pipeline);
 		return;
 	}
+
+	GstElement *media_element = gst_rtsp_media_get_element(media);
+	GstElement *proxy_src = media_element && GST_IS_BIN(media_element)
+		? gst_bin_get_by_name_recurse_up(GST_BIN(media_element), "rtsp_proxy_src")
+		: NULL;
+	if (!proxy_src) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] RTSP media has no proxysrc; refusing to prepare media without the master handoff");
+		if (media_element)
+			GST_ELEMENT_ERROR(media_element, CORE, MISSING_PLUGIN,
+				("RTSP media pipeline is missing rtsp_proxy_src"), (NULL));
+		g_mutex_unlock(&branch->lock);
+		gst_object_unref(proxy_sink);
+		gst_master_pipeline_unref(pipeline);
+		if (media_element) gst_object_unref(media_element);
+		return;
+	}
+
+	g_object_set(proxy_src, "proxysink", proxy_sink, NULL);
+	gst_object_unref(proxy_src);
+	gst_rtsp_media_set_eos_shutdown(media, FALSE);
+	gst_rtsp_media_set_reusable(media, FALSE);
+
+	GstClock *hub_clock = gst_master_pipeline_ref_clock(pipeline);
+	if (hub_clock) {
+		gst_rtsp_media_set_clock(media, hub_clock);
+		gst_object_unref(hub_clock);
+	}
+	GstElement *hub_pipe = gst_master_pipeline_ref_pipe(pipeline);
+	GstObject *media_parent = gst_object_get_parent(GST_OBJECT(media_element));
+	if (hub_pipe && media_parent && GST_IS_PIPELINE(media_parent)) {
+		GstClockTime base_time = gst_element_get_base_time(hub_pipe);
+		gst_element_set_start_time(GST_ELEMENT(media_parent), GST_CLOCK_TIME_NONE);
+		if (base_time != GST_CLOCK_TIME_NONE)
+			gst_element_set_base_time(GST_ELEMENT(media_parent), base_time);
+	}
+	if (media_parent) gst_object_unref(media_parent);
+	if (hub_pipe) gst_object_unref(hub_pipe);
+	gst_object_unref(proxy_sink);
+	gst_object_unref(media_element);
 
 	if (branch->media != media) {
 		if (branch->media) {
@@ -2853,18 +3000,29 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 			hub_branch_ref(branch), hub_branch_closure_unref, 0);
 	}
 	int current_clients = branch->client_count;
-
-	gst_master_pipeline_t *pipeline = branch->pipeline ? gst_master_pipeline_ref(branch->pipeline) : NULL;
 	g_mutex_unlock(&branch->lock);
 
-	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP media configured on %s%s (active_media=%d, single pipeline hub_tee)",
+	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP media configured on %s%s (active_media=%d, proxysink/proxysrc handoff)",
 		branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
 		current_clients);
 
-	if (pipeline) {
-		gst_master_pipeline_request_keyframe(pipeline);
-		gst_master_pipeline_unref(pipeline);
+	gst_master_pipeline_request_keyframe(pipeline);
+	gst_master_pipeline_unref(pipeline);
+}
+
+static void rtsp_media_disconnect_proxy(GstRTSPMedia *media)
+{
+	GstElement *media_element = gst_rtsp_media_get_element(media);
+	if (media_element && GST_IS_BIN(media_element)) {
+		GstElement *proxy_src = gst_bin_get_by_name_recurse_up(
+			GST_BIN(media_element), "rtsp_proxy_src");
+		if (proxy_src) {
+			g_object_set(proxy_src, "proxysink", NULL, NULL);
+			gst_object_unref(proxy_src);
+		}
 	}
+	if (media_element)
+		gst_object_unref(media_element);
 }
 
 static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
@@ -2880,31 +3038,11 @@ static void media_unprepared_cb(GstRTSPMedia *media, gpointer user_data)
 
 	branch->client_count = 0;
 	int remaining = branch->client_count;
-
 	g_signal_handlers_disconnect_by_data(branch->media, branch);
 	gst_object_unref(branch->media);
 	branch->media = NULL;
 	g_mutex_unlock(&branch->lock);
-
-	/* If gst-rtsp-server bypassed hub_rtsp_media_unprepare() (e.g. prepare timeout),
-	 * immediately detach the branch from hub_tee and schedule leave_bin(), leftover
-	 * stream element removal, and dummy-pipeline swap asynchronously on g_rtsp_context
-	 * (mutating media/streams/pipeline synchronously inside the "unprepared" signal crashes). */
-	if (media && HUB_IS_RTSP_MEDIA(media)) {
-		HubRTSPMedia *hub_media = HUB_RTSP_MEDIA(media);
-		g_mutex_lock(&hub_media->lock);
-		bool needs_cleanup = !hub_media->cleaned_up;
-		g_mutex_unlock(&hub_media->lock);
-		if (needs_cleanup) {
-			blog(LOG_WARNING, "[obs-gstreamer-rtspserver] hub_rtsp_media_unprepare was bypassed on %s%s; detaching branch and scheduling async leave_bin/cleanup",
-				branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "");
-			gst_master_pipeline_t *hub = hub_rtsp_media_cleanup_branch(hub_media, media, false, true, "media_unprepared_cb");
-			if (hub) {
-				gst_master_pipeline_ensure_paused(hub);
-				gst_master_pipeline_unref(hub);
-			}
-		}
-	}
+	rtsp_media_disconnect_proxy(media);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP client disconnected on %s%s (remaining=%d)",
 		branch->service ? branch->service : "", branch->mount_point ? branch->mount_point : "",
@@ -3007,6 +3145,8 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	branch->master_branch = NULL;
 	gst_master_pipeline_t *pipeline = branch->pipeline;
 	branch->pipeline = NULL;
+	GstElement *proxy_sink_to_unref = branch->proxy_sink;
+	branch->proxy_sink = NULL;
 
 	gulong gate_probe_id = branch->tcp_gate_probe_id;
 	branch->tcp_gate_probe_id = 0;
@@ -3052,12 +3192,6 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 		if (mounts_to_remove && mount_point_copy) {
 			gst_rtsp_mount_points_remove_factory(mounts_to_remove, mount_point_copy);
 		}
-		HubRTSPMediaFactory *hf = HUB_RTSP_MEDIA_FACTORY(factory_to_unref);
-		g_mutex_lock(&hf->lock);
-		gst_master_pipeline_t *old_hub = hf->hub;
-		hf->hub = NULL;
-		g_mutex_unlock(&hf->lock);
-		if (old_hub) gst_master_pipeline_unref(old_hub);
 		gst_object_unref(factory_to_unref);
 	}
 	if (mounts_to_remove) gst_object_unref(mounts_to_remove);
@@ -3065,6 +3199,7 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 
 	if (media_to_unprepare) {
 		g_signal_handlers_disconnect_by_data(media_to_unprepare, branch);
+		rtsp_media_disconnect_proxy(media_to_unprepare);
 		unprepare_media_on_rtsp_context(media_to_unprepare);
 		gst_object_unref(media_to_unprepare);
 	}
@@ -3089,6 +3224,8 @@ static void stop_branch_internal(struct gst_hub_branch *branch)
 	if (master_branch) {
 		gst_master_pipeline_detach_branch(pipeline, master_branch);
 	}
+	if (proxy_sink_to_unref)
+		gst_object_unref(proxy_sink_to_unref);
 	if (pipeline) {
 		gst_master_pipeline_unref(pipeline);
 	}
