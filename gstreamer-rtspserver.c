@@ -18,6 +18,7 @@
  * media factory and a proxysink/proxysrc handoff below. */
 
 static gint g_hub_rtpbin_seq = 0;
+static gint g_rtsp_stream_seq = 0;
 static gint g_hub_branch_bin_seq = 0;
 
 static const char *hub_errorignore_frag(void)
@@ -1878,6 +1879,7 @@ struct gst_hub_branch {
 	bool active;
 	bool is_pipeline;
 	bool is_tcp;
+	bool is_hevc;
 	int client_count;
 	GstElement *tcp_sink;
 	GstElement *output_pipe;
@@ -2146,6 +2148,65 @@ static GstElement *create_proxy_output_pipeline(
 	return output_pipe;
 }
 
+struct rtsp_proxy_stream_events {
+	bool is_hevc;
+	char *stream_id;
+};
+
+static bool rtsp_push_event_if_missing(
+	GstPad *pad, GstEventType type, GstEvent *event, const char *event_name)
+{
+	GstEvent *existing = gst_pad_get_sticky_event(pad, type, 0);
+	if (existing) {
+		gst_event_unref(existing);
+		gst_event_unref(event);
+		return true;
+	}
+
+	if (!gst_pad_push_event(pad, event)) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to push RTSP proxysrc %s event on pad '%s'",
+			event_name, GST_PAD_NAME(pad));
+		return false;
+	}
+	return true;
+}
+
+static GstPadProbeReturn rtsp_proxy_stream_events_probe(
+	GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+	UNUSED_PARAMETER(info);
+	struct rtsp_proxy_stream_events *stream = user_data;
+	GstCaps *caps = gst_caps_from_string(stream->is_hevc
+		? "video/x-h265, stream-format=(string)byte-stream, alignment=(string)au"
+		: "video/x-h264, stream-format=(string)byte-stream, alignment=(string)au");
+	if (!caps) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to create codec caps for RTSP proxy stream");
+		return GST_PAD_PROBE_DROP;
+	}
+
+	GstSegment segment;
+	gst_segment_init(&segment, GST_FORMAT_TIME);
+	bool success =
+		rtsp_push_event_if_missing(pad, GST_EVENT_STREAM_START,
+			gst_event_new_stream_start(stream->stream_id), "stream-start") &&
+		rtsp_push_event_if_missing(pad, GST_EVENT_CAPS,
+			gst_event_new_caps(caps), "caps") &&
+		rtsp_push_event_if_missing(pad, GST_EVENT_SEGMENT,
+			gst_event_new_segment(&segment), "segment");
+
+	gst_caps_unref(caps);
+	return success ? GST_PAD_PROBE_REMOVE : GST_PAD_PROBE_DROP;
+}
+
+static void rtsp_proxy_stream_events_free(gpointer user_data)
+{
+	struct rtsp_proxy_stream_events *stream = user_data;
+	if (!stream)
+		return;
+	g_free(stream->stream_id);
+	g_free(stream);
+}
+
 static char *build_rtsp_branch_desc(const char *rtsp_pipeline, bool is_hevc)
 {
 	const char *ei_frag = hub_errorignore_frag();
@@ -2319,6 +2380,7 @@ struct gst_hub_branch *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
 	g_mutex_init(&branch->lock);
 
 	branch->active = true;
+	branch->is_hevc = is_hevc;
 	gst_master_branch_t *master_branch = attach_proxy_sink_branch(pipeline, branch);
 	if (!master_branch) {
 		gst_master_pipeline_unref(branch->pipeline);
@@ -2952,6 +3014,34 @@ static void media_configure_cb(GstRTSPMediaFactory *factory, GstRTSPMedia *media
 	}
 
 	g_object_set(proxy_src, "proxysink", proxy_sink, NULL);
+	GstPad *proxy_src_pad = gst_element_get_static_pad(proxy_src, "src");
+	struct rtsp_proxy_stream_events *stream_events =
+		g_new0(struct rtsp_proxy_stream_events, 1);
+	stream_events->is_hevc = branch->is_hevc;
+	stream_events->stream_id = g_strdup_printf("obs-gstreamer-rtsp-%d",
+		g_atomic_int_add(&g_rtsp_stream_seq, 1) + 1);
+	gulong event_probe_id = proxy_src_pad
+		? gst_pad_add_probe(proxy_src_pad, GST_PAD_PROBE_TYPE_BUFFER,
+			rtsp_proxy_stream_events_probe, stream_events,
+			rtsp_proxy_stream_events_free)
+		: 0;
+	if (!proxy_src_pad || !event_probe_id) {
+		blog(LOG_ERROR, "[obs-gstreamer-rtspserver] Failed to install RTSP proxy stream-event probe");
+		GST_ELEMENT_ERROR(media_element, CORE, FAILED,
+			("Could not initialize RTSP proxy stream events"), (NULL));
+		if (!event_probe_id)
+			rtsp_proxy_stream_events_free(stream_events);
+		if (proxy_src_pad)
+			gst_object_unref(proxy_src_pad);
+		g_object_set(proxy_src, "proxysink", NULL, NULL);
+		gst_object_unref(proxy_src);
+		g_mutex_unlock(&branch->lock);
+		gst_object_unref(proxy_sink);
+		gst_master_pipeline_unref(pipeline);
+		gst_object_unref(media_element);
+		return;
+	}
+	gst_object_unref(proxy_src_pad);
 	gst_object_unref(proxy_src);
 	gst_rtsp_media_set_eos_shutdown(media, FALSE);
 	gst_rtsp_media_set_reusable(media, FALSE);
