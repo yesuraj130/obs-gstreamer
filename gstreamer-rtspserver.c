@@ -44,9 +44,11 @@ typedef struct _HubRTSPMedia {
 	GSource *activate_source;
 	guint prepare_poll_count;
 	guint rtp_parented_polls;
+	guint preroll_target_polls;
 	bool logged_join_state;
 	bool linked_for_preroll;
 	bool prepare_pending;
+	bool preroll_target_state_seen;
 	bool activated;
 	bool cleaned_up;
 } HubRTSPMedia;
@@ -984,8 +986,8 @@ static gboolean hub_rtsp_media_activate_timer_cb(gpointer user_data)
 		return G_SOURCE_REMOVE;
 	}
 
-	/* Wait one 20ms tick after rtpbin is parented so default_prepare() finishes
-	 * setup and installs pay0:src preroll probes before hub_tee links and feeds data. */
+	/* Wait for rtpbin setup, then for start_preroll() to request PAUSED. The
+	 * latter happens after gst_rtsp_stream_join_bin() installs its probes. */
 	g_mutex_lock(&self->lock);
 	self->rtp_parented_polls++;
 	guint ppolls = self->rtp_parented_polls;
@@ -998,12 +1000,41 @@ static gboolean hub_rtsp_media_activate_timer_cb(gpointer user_data)
 		return G_SOURCE_CONTINUE;
 	}
 
+	g_mutex_lock(&self->lock);
+	if (self->preroll_target_state_seen)
+		self->preroll_target_polls++;
+	guint preroll_polls = self->preroll_target_polls;
+	g_mutex_unlock(&self->lock);
+	if (preroll_polls < 2) {
+		if (hub_pipe) gst_object_unref(hub_pipe);
+		gst_master_pipeline_unref(hub);
+		bfree(bname);
+		return G_SOURCE_CONTINUE;
+	}
+
 	if (hub_pipe) gst_object_unref(hub_pipe);
 	gst_master_pipeline_unref(hub);
 	bfree(bname);
 
 	hub_rtsp_media_link_for_preroll(self, "preroll_timer");
 	return G_SOURCE_CONTINUE;
+}
+
+static void hub_rtsp_media_target_state_cb(GstRTSPMedia *media, gint state, gpointer user_data)
+{
+	UNUSED_PARAMETER(user_data);
+	if (state != GST_STATE_PAUSED || !HUB_IS_RTSP_MEDIA(media))
+		return;
+
+	HubRTSPMedia *self = HUB_RTSP_MEDIA(media);
+	g_mutex_lock(&self->lock);
+	if (!self->cleaned_up && self->prepare_pending) {
+		self->preroll_target_state_seen = true;
+		self->preroll_target_polls = 0;
+		blog(LOG_INFO, "[obs-gstreamer-rtspserver] RTSP requested PAUSED preroll (branch='%s'); deferring hub activation",
+			self->branch_name ? self->branch_name : "RTSP");
+	}
+	g_mutex_unlock(&self->lock);
 }
 
 static void hub_rtsp_media_prepared_cb(GstRTSPMedia *media, gpointer user_data)
@@ -1366,7 +1397,9 @@ static gboolean hub_rtsp_media_prepare(GstRTSPMedia *media, GstRTSPThread *threa
 	self->activated = false;
 	self->prepare_poll_count = 0;
 	self->rtp_parented_polls = 0;
+	self->preroll_target_polls = 0;
 	self->logged_join_state = false;
+	self->preroll_target_state_seen = false;
 	g_mutex_unlock(&self->lock);
 
 	blog(LOG_INFO, "[obs-gstreamer-rtspserver] hub_rtsp_media_prepare: enter (branch='%s')",
@@ -1396,9 +1429,9 @@ static gboolean hub_rtsp_media_prepare(GstRTSPMedia *media, GstRTSPThread *threa
 		}
 	}
 
-	/* Poll on g_rtsp_context without touching MEDIA_LOCK until default_prepare() adds
-	 * rtpbin to hub_pipe and installs pay0:src preroll probes, then link hub_tee -> branch_bin
-	 * and set hub->pipe to PLAYING so pay0:src prerolls and unblocks wait_preroll(). */
+	/* Poll without touching MEDIA_LOCK. Do not feed the hub until RTSP has joined
+	 * its streams and requested PAUSED for preroll; starting the shared live
+	 * pipeline earlier can race RTSP's own PAUSED -> PLAYING transition. */
 	g_mutex_lock(&g_rtsp_ctx_mutex);
 	GMainContext *ctx = g_rtsp_context ? g_main_context_ref(g_rtsp_context) : NULL;
 	g_mutex_unlock(&g_rtsp_ctx_mutex);
@@ -1782,6 +1815,7 @@ static GstRTSPMedia *hub_rtsp_media_factory_construct(GstRTSPMediaFactory *facto
 	if (hub_pipe) gst_object_unref(hub_pipe);
 
 	g_signal_connect(media, "prepared", G_CALLBACK(hub_rtsp_media_prepared_cb), NULL);
+	g_signal_connect(media, "target-state", G_CALLBACK(hub_rtsp_media_target_state_cb), NULL);
 	if (gst_rtsp_media_get_status(media) == GST_RTSP_MEDIA_STATUS_PREPARED)
 		hub_rtsp_media_prepared_cb(media, NULL);
 
