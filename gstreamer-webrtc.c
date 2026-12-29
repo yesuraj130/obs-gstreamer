@@ -157,8 +157,15 @@ static void configure_whep_sink(struct gstreamer_webrtc *webrtc, GstElement *whe
 	}
 	if (turn && turn[0] && g_strcmp0(turn, "none") != 0) {
 		if (g_object_class_find_property(sink_cls, "turn-servers")) {
-			const char *turns[] = { turn, NULL };
-			g_object_set(whepsink, "turn-servers", turns, NULL);
+			GValue arr = G_VALUE_INIT;
+			GValue item = G_VALUE_INIT;
+			g_value_init(&arr, GST_TYPE_ARRAY);
+			g_value_init(&item, G_TYPE_STRING);
+			g_value_set_string(&item, turn);
+			gst_value_array_append_value(&arr, &item);
+			g_value_unset(&item);
+			g_object_set_property(G_OBJECT(whepsink), "turn-servers", &arr);
+			g_value_unset(&arr);
 			blog(LOG_INFO, "[obs-gstreamer-webrtc] '%s': configured TURN relay: %s",
 			     webrtc->name ? webrtc->name : "WebRTC", turn);
 		} else if (g_object_class_find_property(sink_cls, "turn-server")) {
@@ -185,8 +192,6 @@ static void configure_whep_sink(struct gstreamer_webrtc *webrtc, GstElement *whe
 	if (!host_configured) {
 		if (g_object_class_find_property(sink_cls, "host-addr")) {
 			g_object_set(whepsink, "host-addr", host_addr, NULL);
-		} else if (g_object_class_find_property(sink_cls, "web-server-host-addr")) {
-			g_object_set(whepsink, "web-server-host-addr", host_addr, NULL);
 		} else {
 			blog(LOG_WARNING, "[obs-gstreamer-webrtc] '%s': could not find host-addr property on whepserversink",
 			     webrtc->name ? webrtc->name : "WebRTC");
