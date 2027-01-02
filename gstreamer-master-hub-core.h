@@ -40,8 +40,6 @@ extern "C" {
 #define HUB_MAX_TEARDOWN_RETAINED    16
 #define HUB_MAX_TEARDOWN_WORKERS     4
 #define HUB_TEARDOWN_EOS_WAIT_NS     5000000000ULL /* 5s */
-#define HUB_TEARDOWN_HUNG_NS         5000000000ULL /* 5s */
-#define HUB_SHUTDOWN_WAIT_NS         3000000000ULL /* 3s */
 
 #define HUB_PS_MAX_BYTES             4096
 #define HUB_MAX_NALS_PER_AU          256

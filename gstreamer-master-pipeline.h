@@ -39,11 +39,9 @@ extern "C" {
 #endif
 
 typedef struct gst_master_pipeline gst_master_pipeline_t;
-typedef struct gst_master_branch gst_master_branch_t;
 typedef struct gst_hub_subscriber gst_hub_subscriber_t;
 
 typedef void (*gst_master_state_cb)(bool active, gpointer user_data);
-typedef void (*gst_master_branch_error_cb)(gst_master_branch_t *branch, const char *error_msg, gpointer user_data);
 typedef void (*gst_hub_sub_error_cb)(gst_hub_subscriber_t *sub, const char *error_msg, bool fatal_not_linked, gpointer user_data);
 
 /* Audio format requested by a subscriber */
@@ -115,12 +113,10 @@ struct gst_hub_subscriber {
 	bool               has_video_base;
 	uint64_t           video_base_pts;
 	bool               has_audio_base;
-	uint64_t           audio_base_pts;
 	hub_recov_corr_t   recov;
 	hub_push_budget_t  push_budget;
 	uint64_t           push_count;
 	uint64_t           drop_count;
-	uint64_t           last_video_appsrc_dropped;
 	hub_latency_stats_t push_latency;
 
 	/* Protected by hub->sub_mutex */
@@ -134,27 +130,6 @@ struct gst_hub_subscriber {
 	gst_hub_sub_error_cb error_cb;
 	gpointer           error_user_data;
 	GDestroyNotify     error_user_data_destroy;
-};
-
-/* Legacy branch struct retained for source compatibility */
-struct gst_master_branch
-{
-	volatile gint refcount;
-	gst_master_pipeline_t *hub;
-	GstElement *bin;
-	GstElement *aux_element;
-	GPtrArray *extra_elements;
-	GstPad *tee_pad;
-	GstPad *sink_pad;
-	gulong keyframe_probe_id;
-	volatile gint waiting_for_keyframe;
-	volatile gint active;
-	volatile gint failed;
-	char *name;
-	bool detaching;
-	gst_master_branch_error_cb error_cb;
-	gpointer error_user_data;
-	GDestroyNotify error_user_data_destroy;
 };
 
 /* Telemetry snapshot for dock UI / JSON export (v4.4 §3.7) */
@@ -226,7 +201,6 @@ struct gst_master_pipeline
 	GstElement *pipe;
 	GstElement *appsrc;
 	GstElement *appsink;
-	GstElement *tee; /* Legacy alias (NULL in v4.4 hub mode unless custom tee) */
 	GstClock *clock;
 	gs_stagesurf_t *stagesurf;
 	bool gpu_input;
@@ -344,11 +318,6 @@ struct gst_master_pipeline
 	gpointer cpu_frame_cache;
 	uint64_t cpu_frame_drop_count;
 
-	GPtrArray *branches;
-	GMutex branch_mutex;
-	gint pending_error_tasks;
-	GMutex error_task_mutex;
-	GCond error_task_cond;
 	volatile gint refcount;
 	volatile gint destroying;
 
@@ -366,12 +335,9 @@ gst_master_pipeline_t *gst_master_pipeline_create(const char *custom_master_pipe
 gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t width, uint32_t height, uint32_t fps_num, uint32_t fps_den, bool gpu_input, GstVideoFormat raw_format, gst_master_state_cb state_cb, gpointer user_data);
 const char *gst_master_pipeline_get_codec(gst_master_pipeline_t *hub);
 bool gst_master_pipeline_is_h265(gst_master_pipeline_t *hub);
-GstElement *gst_master_pipeline_get_pipe(gst_master_pipeline_t *hub);
-GstElement *gst_master_pipeline_get_tee(gst_master_pipeline_t *hub);
-GstClock *gst_master_pipeline_get_clock(gst_master_pipeline_t *hub);
-GstElement *gst_master_pipeline_ref_pipe(gst_master_pipeline_t *hub);
 GstClock *gst_master_pipeline_ref_clock(gst_master_pipeline_t *hub);
 GMainContext *gst_master_pipeline_get_main_context(gst_master_pipeline_t *hub);
+void gst_master_pipeline_set_gpu_buffer_slots(gst_master_pipeline_t *hub, int slots);
 gst_master_pipeline_t *gst_master_pipeline_ref(gst_master_pipeline_t *hub);
 void gst_master_pipeline_unref(gst_master_pipeline_t *hub);
 void gst_master_pipeline_destroy(gst_master_pipeline_t *hub);
@@ -419,25 +385,6 @@ void gst_master_pipeline_request_keyframe(gst_master_pipeline_t *hub);
 
 /* Telemetry snapshot for dock UI / JSON export */
 void gst_master_pipeline_get_telemetry(gst_master_pipeline_t *hub, gst_master_telemetry_t *out);
-
-/* Legacy tee-branch compatibility wrappers */
-gst_master_branch_t *gst_master_pipeline_attach_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe);
-gst_master_branch_t *gst_master_pipeline_attach_branch_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
-gst_master_branch_t *gst_master_pipeline_attach_branch_deferred_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
-gst_master_branch_t *gst_master_pipeline_link_branch(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe);
-gst_master_branch_t *gst_master_pipeline_link_branch_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
-gst_master_branch_t *gst_master_pipeline_link_branch_deferred_with_error_cb(gst_master_pipeline_t *hub, GstElement *branch_bin, const char *name, bool wait_for_keyframe, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
-void gst_master_pipeline_detach_branch(gst_master_pipeline_t *hub, gst_master_branch_t *branch);
-void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_master_branch_t *branch, bool active);
-void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub);
-void gst_master_pipeline_restore_bus_handler(gst_master_pipeline_t *hub);
-void gst_master_pipeline_set_branch_error_cb(gst_master_pipeline_t *hub, gst_master_branch_t *branch, gst_master_branch_error_cb cb, gpointer user_data, GDestroyNotify destroy_notify);
-void gst_master_pipeline_set_branch_aux_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *aux_element);
-void gst_master_pipeline_add_branch_extra_element(gst_master_pipeline_t *hub, gst_master_branch_t *branch, GstElement *elem);
-void gst_master_pipeline_set_gpu_buffer_slots(gst_master_pipeline_t *hub, int slots);
-gst_master_branch_t *gst_master_branch_ref(gst_master_branch_t *branch);
-void gst_master_branch_unref(gst_master_branch_t *branch);
-bool gst_master_pipeline_has_errorignore(void);
 
 #ifdef __cplusplus
 }

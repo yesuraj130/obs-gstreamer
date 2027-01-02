@@ -879,18 +879,6 @@ gst_hub_branch_t *gst_rtsp_branch_start_ex(gst_master_pipeline_t *pipeline,
 	return b;
 }
 
-gst_hub_branch_t *gst_rtsp_branch_start(gst_master_pipeline_t *pipeline,
-                                        const char *name,
-                                        const char *service,
-                                        const char *mount,
-                                        const char *encoder_type,
-                                        const char *rtsp_pipeline,
-                                        const char *protocols)
-{
-	return gst_rtsp_branch_start_ex(pipeline, name, service, mount, encoder_type, rtsp_pipeline,
-		protocols, HUB_SUB_AUDIO_AAC);
-}
-
 gst_hub_branch_t *gst_tcp_branch_start(gst_master_pipeline_t *pipeline,
                                        const char *name,
                                        const char *host,
@@ -932,14 +920,6 @@ gst_hub_branch_t *gst_custom_branch_start_ex(gst_master_pipeline_t *pipeline,
 		return NULL;
 	}
 	return b;
-}
-
-gst_hub_branch_t *gst_custom_branch_start(gst_master_pipeline_t *pipeline,
-                                          const char *name,
-                                          const char *encoder_type,
-                                          const char *custom_pipeline)
-{
-	return gst_custom_branch_start_ex(pipeline, name, encoder_type, custom_pipeline, false);
 }
 
 gst_hub_branch_t *gst_rtmp_branch_start(gst_master_pipeline_t *pipeline,
@@ -1197,28 +1177,6 @@ uint32_t gst_render_hub_get_branch_reconnect_delay_ms(const gst_hub_branch_t *br
 	uint32_t d = m->reconn.last_delay_ms;
 	g_mutex_unlock(&m->lock);
 	return d;
-}
-
-gst_hub_branch_t *gst_render_hub_start_branch(const gst_hub_output_params_t *params)
-{
-	if (!params || !params->master_pipe) return NULL;
-	return gst_rtsp_branch_start(params->master_pipe, params->name, params->rtsp_service,
-		params->rtsp_mount, params->encoder_type, params->rtsp_pipeline, params->rtsp_protocols);
-}
-
-gst_hub_branch_t *gst_render_hub_start_branch_data(obs_data_t *settings)
-{
-	UNUSED_PARAMETER(settings);
-	return NULL;
-}
-
-gst_hub_branch_t *gst_render_hub_start_pipeline_branch(const char *name, const char *source_type, const char *source_name, const char *pipeline_str)
-{
-	UNUSED_PARAMETER(name);
-	UNUSED_PARAMETER(source_type);
-	UNUSED_PARAMETER(source_name);
-	UNUSED_PARAMETER(pipeline_str);
-	return NULL;
 }
 
 void gst_render_hub_shutdown(void)

@@ -79,16 +79,6 @@ bool obs_frontend_add_dock_by_id(const char *id, const char *title, void *dock) 
 #include <algorithm>
 #include <cctype>
 
-#define DEFAULT_MASTER_PIPELINE \
-	"appsrc name=hub_appsrc is-live=true format=GST_FORMAT_TIME do-timestamp=false leaky-type=downstream max-buffers=1 " \
-	"caps=\"video/x-raw, format=RGBA, width=%u, height=%u, framerate=%u/%u\" ! " \
-	"videoconvert ! video/x-raw, format=NV12 ! " \
-	"x264enc tune=zerolatency speed-preset=ultrafast bframes=0 key-int-max=30 bitrate=4000 ! " \
-	"h264parse config-interval=-1 ! video/x-h264, stream-format=byte-stream, alignment=au ! " \
-	"tee name=hub_tee allow-not-linked=true " \
-	"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! " \
-	"fakesink name=hub_keepalive_sink sync=false async=false"
-
 #define DEFAULT_RTSP_PIPELINE \
 	"queue name=rtsp_in_q leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! " \
 	"video/x-h264, stream-format=byte-stream, alignment=au ! " \
@@ -207,7 +197,6 @@ struct GstMasterHub {
 	std::string source_type;      /* "Program Output", "Scene", "Source" */
 	std::string source_name;
 	std::string scene_name;
-	std::string render_mode;      /* Deprecated compatibility */
 	std::string capture_method;   /* 4 Callbacks */
 	std::string gpu_encoder_type; /* "auto", "nvenc", "vaapi", "vtenc", "x264enc" */
 	std::string video_codec;      /* "h264", "h265" */
@@ -229,7 +218,6 @@ struct GstMasterHub {
 		  source_type("Program Output"),
 		  source_name(""),
 		  scene_name(""),
-		  render_mode("Render Callback (GPU Direct Texture)"),
 		  capture_method("Render Callback (GPU Direct Texture)"),
 		  gpu_encoder_type("auto"),
 		  video_codec("h264"),
@@ -1202,14 +1190,6 @@ public:
 		m_isExpanded = !m_isExpanded;
 		m_contentWidget->setVisible(m_isExpanded);
 		m_headerBtn->setChecked(m_isExpanded);
-		updateHeader();
-	}
-
-	void setExpanded(bool exp)
-	{
-		m_isExpanded = exp;
-		m_contentWidget->setVisible(exp);
-		m_headerBtn->setChecked(exp);
 		updateHeader();
 	}
 
@@ -2208,20 +2188,6 @@ private:
 			export_dock_status_json();
 			refreshDestList();
 		}
-	}
-
-	void toggleSelectedDestination()
-	{
-		int row = m_destList->currentRow();
-		if (row < 0 || row >= (int)m_hub->destinations.size()) return;
-		auto &dest = m_hub->destinations[row];
-		if (dest->is_active) {
-			stop_destination(m_hub.get(), dest.get());
-		} else {
-			start_destination(m_hub.get(), dest.get());
-		}
-		export_dock_status_json();
-		refreshDestList();
 	}
 
 	void onAddDestinationClicked()
