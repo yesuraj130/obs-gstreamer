@@ -310,8 +310,13 @@ static void branch_sub_error_cb(gst_hub_subscriber_t *sub, const char *error_msg
 	if (!b) return;
 	blog(LOG_WARNING, "[obs-gstreamer-hub] Branch '%s' isolated by hub: %s",
 		b->name ? b->name : "branch", error_msg ? error_msg : "error");
-	if (b->reconnect_enabled)
+	if (b->reconnect_enabled) {
 		branch_schedule_reconnect(b, error_msg);
+	} else {
+		g_mutex_lock(&b->lock);
+		b->active = false;
+		g_mutex_unlock(&b->lock);
+	}
 }
 
 static void branch_attach_bus_watch(gst_hub_branch_t *b, GstElement *pipe)
@@ -375,6 +380,12 @@ static void branch_schedule_reconnect(gst_hub_branch_t *b, const char *reason)
 	b->video_appsrc = NULL;
 	GstElement *asrc = b->audio_appsrc;
 	b->audio_appsrc = NULL;
+	GstElement *sink = b->sink_elem;
+	b->sink_elem = NULL;
+	gulong aid = b->sig_added_id;
+	b->sig_added_id = 0;
+	gulong rid = b->sig_removed_id;
+	b->sig_removed_id = 0;
 	GSource *bsrc = b->bus_source;
 	b->bus_source = NULL;
 	g_mutex_unlock(&b->lock);
@@ -385,6 +396,11 @@ static void branch_schedule_reconnect(gst_hub_branch_t *b, const char *reason)
 	if (bsrc) {
 		g_source_destroy(bsrc);
 		g_source_unref(bsrc);
+	}
+	if (sink) {
+		if (aid) g_signal_handler_disconnect(sink, aid);
+		if (rid) g_signal_handler_disconnect(sink, rid);
+		gst_object_unref(sink);
 	}
 	/* Detach subscriber FIRST so master encoder pauses during backoff */
 	if (sub && b->master_pipe)
@@ -413,11 +429,8 @@ static void branch_schedule_reconnect(gst_hub_branch_t *b, const char *reason)
 
 /* --- ON_CLIENT Signal Handlers (TCP Server & SRT Listener) --- */
 
-static void on_listener_client_added(GstElement *elem, GObject *obj, gpointer user_data)
+static void listener_handle_client_added(gst_hub_branch_t *b)
 {
-	UNUSED_PARAMETER(elem);
-	UNUSED_PARAMETER(obj);
-	gst_hub_branch_t *b = (gst_hub_branch_t *)user_data;
 	if (!b) return;
 	g_mutex_lock(&b->lock);
 	if (!hub_cb_acct_enter_cb(&b->cb_acct)) {
@@ -445,11 +458,8 @@ static void on_listener_client_added(GstElement *elem, GObject *obj, gpointer us
 	g_mutex_unlock(&b->lock);
 }
 
-static void on_listener_client_removed(GstElement *elem, GObject *obj, gpointer user_data)
+static void listener_handle_client_removed(gst_hub_branch_t *b)
 {
-	UNUSED_PARAMETER(elem);
-	UNUSED_PARAMETER(obj);
-	gst_hub_branch_t *b = (gst_hub_branch_t *)user_data;
 	if (!b) return;
 	g_mutex_lock(&b->lock);
 	if (!hub_cb_acct_enter_cb(&b->cb_acct)) {
@@ -475,6 +485,37 @@ static void on_listener_client_removed(GstElement *elem, GObject *obj, gpointer 
 	g_mutex_unlock(&b->lock);
 }
 
+static void on_tcp_client_added(GstElement *elem, GObject *obj, gpointer user_data)
+{
+	UNUSED_PARAMETER(elem);
+	UNUSED_PARAMETER(obj);
+	listener_handle_client_added((gst_hub_branch_t *)user_data);
+}
+
+static void on_tcp_client_removed(GstElement *elem, GObject *obj, gint status, gpointer user_data)
+{
+	UNUSED_PARAMETER(elem);
+	UNUSED_PARAMETER(obj);
+	UNUSED_PARAMETER(status);
+	listener_handle_client_removed((gst_hub_branch_t *)user_data);
+}
+
+static void on_srt_caller_added(GstElement *elem, gint id, GObject *addr, gpointer user_data)
+{
+	UNUSED_PARAMETER(elem);
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(addr);
+	listener_handle_client_added((gst_hub_branch_t *)user_data);
+}
+
+static void on_srt_caller_removed(GstElement *elem, gint id, GObject *addr, gpointer user_data)
+{
+	UNUSED_PARAMETER(elem);
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(addr);
+	listener_handle_client_removed((gst_hub_branch_t *)user_data);
+}
+
 /* --- Independent Pipeline Builder for Push / Listener / File / Custom --- */
 
 static bool branch_launch_push_pipeline(gst_hub_branch_t *b)
@@ -494,7 +535,7 @@ static bool branch_launch_push_pipeline(gst_hub_branch_t *b)
 			if (need_audio)
 				desc = g_strdup_printf(
 					"appsrc name=vsrc ! %s ! mux. "
-					"appsrc name=asrc ! mux. "
+					"appsrc name=asrc ! aacparse ! mux. "
 					"mpegtsmux name=mux alignment=7 ! gdppay ! tcpserversink name=sink host=%s port=%d sync=false recover-policy=keyframe sync-method=latest-keyframe",
 					vparse, host, port);
 			else
@@ -510,7 +551,7 @@ static bool branch_launch_push_pipeline(gst_hub_branch_t *b)
 			if (need_audio)
 				desc = g_strdup_printf(
 					"appsrc name=vsrc ! %s ! mux. "
-					"appsrc name=asrc ! mux. "
+					"appsrc name=asrc ! aacparse ! mux. "
 					"mpegtsmux name=mux alignment=7 ! tcpserversink name=sink host=%s port=%d sync=false recover-policy=keyframe sync-method=latest-keyframe",
 					vparse, host, port);
 			else
@@ -638,10 +679,10 @@ static bool branch_launch_push_pipeline(gst_hub_branch_t *b)
 		g_mutex_lock(&b->lock);
 		hub_cb_acct_attach_source(&b->cb_acct);
 		added_id = g_signal_connect_data(sink, "client-added",
-			G_CALLBACK(on_listener_client_added), branch_ref(b), branch_closure_notify, 0);
+			G_CALLBACK(on_tcp_client_added), branch_ref(b), branch_closure_notify, 0);
 		hub_cb_acct_attach_source(&b->cb_acct);
 		removed_id = g_signal_connect_data(sink, "client-removed",
-			G_CALLBACK(on_listener_client_removed), branch_ref(b), branch_closure_notify, 0);
+			G_CALLBACK(on_tcp_client_removed), branch_ref(b), branch_closure_notify, 0);
 		g_mutex_unlock(&b->lock);
 	} else if (b->type == HUB_BRANCH_TYPE_SRT_LISTENER && sink) {
 		GType stype = G_OBJECT_TYPE(sink);
@@ -651,10 +692,10 @@ static bool branch_launch_push_pipeline(gst_hub_branch_t *b)
 			g_mutex_lock(&b->lock);
 			hub_cb_acct_attach_source(&b->cb_acct);
 			added_id = g_signal_connect_data(sink, "caller-added",
-				G_CALLBACK(on_listener_client_added), branch_ref(b), branch_closure_notify, 0);
+				G_CALLBACK(on_srt_caller_added), branch_ref(b), branch_closure_notify, 0);
 			hub_cb_acct_attach_source(&b->cb_acct);
 			removed_id = g_signal_connect_data(sink, "caller-removed",
-				G_CALLBACK(on_listener_client_removed), branch_ref(b), branch_closure_notify, 0);
+				G_CALLBACK(on_srt_caller_removed), branch_ref(b), branch_closure_notify, 0);
 			g_mutex_unlock(&b->lock);
 		} else {
 			b->srt_on_client = false;
@@ -746,14 +787,26 @@ static void rtsp_session_unprepared(GstRTSPMedia *media, gpointer user_data)
 	sctx->sub = NULL;
 
 	if (b) {
+		bool owned_by_session = false;
+		gst_master_pipeline_t *mp = NULL;
 		g_mutex_lock(&b->lock);
 		if (b->rtsp_sessions && sub)
-			g_ptr_array_remove(b->rtsp_sessions, sub);
+			owned_by_session = (g_ptr_array_remove(b->rtsp_sessions, sub) == TRUE);
+		if (b->master_pipe)
+			mp = gst_master_pipeline_ref(b->master_pipe);
 		if (b->client_count > 0)
 			b->client_count--;
 		g_mutex_unlock(&b->lock);
-		if (sub && b->master_pipe)
-			gst_master_pipeline_detach_subscriber(b->master_pipe, sub);
+		if (owned_by_session && sub) {
+			if (mp)
+				gst_master_pipeline_detach_subscriber(mp, sub);
+			else
+				gst_hub_subscriber_unref(sub);
+		}
+		if (mp)
+			gst_master_pipeline_unref(mp);
+		if (sub)
+			gst_hub_subscriber_unref(sub); /* drop sctx extra ref */
 		branch_unref(b);
 	} else if (sub) {
 		gst_hub_subscriber_unref(sub);
@@ -767,46 +820,72 @@ static void rtsp_media_configure(GstRTSPMediaFactory *factory, GstRTSPMedia *med
 	gst_hub_branch_t *b = (gst_hub_branch_t *)user_data;
 	if (!b || !media) return;
 
+	gst_master_pipeline_t *mp = NULL;
+	hub_sub_audio_mode_t audio_mode = HUB_SUB_AUDIO_NONE;
+	g_mutex_lock(&b->lock);
+	if (b->destroy_started || !b->master_pipe) {
+		g_mutex_unlock(&b->lock);
+		return;
+	}
+	mp = gst_master_pipeline_ref(b->master_pipe);
+	audio_mode = b->audio_mode;
+	g_mutex_unlock(&b->lock);
+
 	GstElement *elem = gst_rtsp_media_get_element(media);
-	if (!elem) return;
+	if (!elem) {
+		gst_master_pipeline_unref(mp);
+		return;
+	}
 	GstElement *vsrc = gst_bin_get_by_name(GST_BIN(elem), "rtsp_vsrc");
-	GstElement *asrc = (b->audio_mode != HUB_SUB_AUDIO_NONE)
+	GstElement *asrc = (audio_mode != HUB_SUB_AUDIO_NONE)
 		? gst_bin_get_by_name(GST_BIN(elem), "rtsp_asrc") : NULL;
 	gst_object_unref(elem);
 
 	if (!vsrc) {
 		if (asrc) gst_object_unref(asrc);
+		gst_master_pipeline_unref(mp);
 		return;
 	}
 
 	configure_branch_appsrc(vsrc, branch_video_caps_str(b), 4);
 	if (asrc)
-		configure_branch_appsrc(asrc, branch_audio_caps_str(b->audio_mode), 8);
+		configure_branch_appsrc(asrc, branch_audio_caps_str(audio_mode), 8);
 
 	gst_hub_subscriber_t *sub = gst_master_pipeline_attach_subscriber(
-		b->master_pipe,
+		mp,
 		b->name,
 		vsrc,
 		asrc,
 		HUB_PTS_REBASE_ZERO, /* Fresh GstRTSPMedia pipeline per client! */
-		asrc ? b->audio_mode : HUB_SUB_AUDIO_NONE,
+		asrc ? audio_mode : HUB_SUB_AUDIO_NONE,
 		true,
 		NULL, NULL, NULL);
 
 	gst_object_unref(vsrc);
 	if (asrc) gst_object_unref(asrc);
-	if (!sub) return;
+	if (!sub) {
+		gst_master_pipeline_unref(mp);
+		return;
+	}
 
 	g_mutex_lock(&b->lock);
+	if (b->destroy_started) {
+		g_mutex_unlock(&b->lock);
+		gst_master_pipeline_detach_subscriber(mp, sub);
+		gst_master_pipeline_unref(mp);
+		return;
+	}
 	b->client_count++;
 	if (!b->rtsp_sessions)
 		b->rtsp_sessions = g_ptr_array_new();
-	g_ptr_array_add(b->rtsp_sessions, sub);
+	g_ptr_array_add(b->rtsp_sessions, sub); /* list owns caller-detach ref */
 	g_mutex_unlock(&b->lock);
+
+	gst_master_pipeline_unref(mp);
 
 	rtsp_session_ctx_t *sctx = g_new0(rtsp_session_ctx_t, 1);
 	sctx->branch = branch_ref(b);
-	sctx->sub = sub;
+	sctx->sub = gst_hub_subscriber_ref(sub); /* sctx owns extra ref */
 	g_signal_connect(media, "unprepared", G_CALLBACK(rtsp_session_unprepared), sctx);
 }
 
@@ -824,7 +903,6 @@ gst_hub_branch_t *gst_rtsp_branch_start_ex(gst_master_pipeline_t *pipeline,
                                            hub_sub_audio_mode_t audio_mode)
 {
 	UNUSED_PARAMETER(encoder_type);
-	UNUSED_PARAMETER(rtsp_pipeline);
 	if (!pipeline) return NULL;
 
 	const char *svc = (service && service[0]) ? service : "8554";
@@ -839,9 +917,14 @@ gst_hub_branch_t *gst_rtsp_branch_start_ex(gst_master_pipeline_t *pipeline,
 	b->protocols = g_strdup(protocols ? protocols : "all");
 	b->rtsp_server = srv;
 
-	const char *vpay = b->is_h265
+	const char *default_vpay = b->is_h265
 		? "h265parse config-interval=-1 ! rtph265pay name=pay0 pt=96 config-interval=1"
 		: "h264parse config-interval=-1 ! rtph264pay name=pay0 pt=96 config-interval=1";
+	const char *vpay = default_vpay;
+	if (rtsp_pipeline && rtsp_pipeline[0] && strstr(rtsp_pipeline, "pay0") != NULL &&
+	    (!b->is_h265 || strstr(rtsp_pipeline, "265") != NULL)) {
+		vpay = rtsp_pipeline;
+	}
 	gchar *launch = NULL;
 	if (audio_mode == HUB_SUB_AUDIO_OPUS && gst_master_pipeline_element_available("rtpopuspay")) {
 		launch = g_strdup_printf(
@@ -1074,6 +1157,8 @@ void gst_render_hub_stop_branch(gst_hub_branch_t *b)
 	bool finalize_eos = b->finalize_eos;
 	GPtrArray *rsess = b->rtsp_sessions;
 	b->rtsp_sessions = NULL;
+	gst_master_pipeline_t *mp = b->master_pipe;
+	b->master_pipe = NULL;
 	g_mutex_unlock(&b->lock);
 
 	if (rsrc) { g_source_destroy(rsrc); g_source_unref(rsrc); }
@@ -1089,8 +1174,10 @@ void gst_render_hub_stop_branch(gst_hub_branch_t *b)
 		if (rsess) {
 			for (guint i = 0; i < rsess->len; i++) {
 				gst_hub_subscriber_t *s = g_ptr_array_index(rsess, i);
-				if (s && b->master_pipe)
-					gst_master_pipeline_detach_subscriber(b->master_pipe, s);
+				if (s && mp)
+					gst_master_pipeline_detach_subscriber(mp, s);
+				else if (s)
+					gst_hub_subscriber_unref(s);
 			}
 			g_ptr_array_free(rsess, TRUE);
 		}
@@ -1105,13 +1192,13 @@ void gst_render_hub_stop_branch(gst_hub_branch_t *b)
 		g_cond_wait_until(&b->cb_drain_cond, &b->lock, deadline);
 	g_mutex_unlock(&b->lock);
 
-	if (sub && b->master_pipe)
-		gst_master_pipeline_detach_subscriber(b->master_pipe, sub);
+	if (sub && mp)
+		gst_master_pipeline_detach_subscriber(mp, sub);
 	else if (sub)
 		gst_hub_subscriber_unref(sub);
 
-	if (pipe && b->master_pipe)
-		gst_master_pipeline_submit_teardown(b->master_pipe, b->name, pipe, vsrc, asrc, NULL, finalize_eos);
+	if (pipe && mp)
+		gst_master_pipeline_submit_teardown(mp, b->name, pipe, vsrc, asrc, NULL, finalize_eos);
 	else {
 		if (pipe) {
 			gst_element_set_state(pipe, GST_STATE_NULL);
@@ -1121,10 +1208,8 @@ void gst_render_hub_stop_branch(gst_hub_branch_t *b)
 		if (asrc) gst_object_unref(asrc);
 	}
 
-	if (b->master_pipe) {
-		gst_master_pipeline_unref(b->master_pipe);
-		b->master_pipe = NULL;
-	}
+	if (mp)
+		gst_master_pipeline_unref(mp);
 	branch_unref(b);
 }
 

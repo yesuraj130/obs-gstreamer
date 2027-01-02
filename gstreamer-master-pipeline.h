@@ -112,6 +112,7 @@ struct gst_hub_subscriber {
 	bool               wants_video;
 	bool               has_video_base;
 	uint64_t           video_base_pts;
+	uint64_t           branch_base_rt;
 	bool               has_audio_base;
 	hub_recov_corr_t   recov;
 	hub_push_budget_t  push_budget;

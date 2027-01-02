@@ -316,6 +316,14 @@ const char *gst_master_pipeline_select_encoder(const char *requested_encoder, co
 	/* 1. Handle explicit encoder selection with smart platform alias resolution */
 	if (requested_encoder && requested_encoder[0] && g_strcmp0(requested_encoder, "auto") != 0)
 	{
+		if (is_d3d11 && gpu_input)
+		{
+			if (g_strcmp0(requested_encoder, "nvh264enc") == 0 && gst_master_pipeline_element_available("nvd3d11h264enc"))
+				return "nvd3d11h264enc";
+			if (g_strcmp0(requested_encoder, "nvh265enc") == 0 && gst_master_pipeline_element_available("nvd3d11h265enc"))
+				return "nvd3d11h265enc";
+		}
+
 		if (gst_master_pipeline_element_available(requested_encoder))
 			return requested_encoder;
 
@@ -393,7 +401,7 @@ const char *gst_master_pipeline_select_encoder(const char *requested_encoder, co
 			"nvd3d11h264enc", "nvh264enc", "qsvh264enc", "amfh264enc", "mfh264enc", "x264enc", NULL
 		};
 		static const char *const win_h265_priority[] = {
-			"nvd3d11h265enc", "nvh265enc", "qsvh265enc", "amfh265enc", "mfh265enc", "x265enc", "x264enc", NULL
+			"nvd3d11h265enc", "nvh265enc", "qsvh265enc", "amfh265enc", "mfh265enc", "x265enc", NULL
 		};
 		const char *const *win_priority = is_h265 ? win_h265_priority : win_h264_priority;
 		for (int i = 0; win_priority[i] != NULL; i++)
@@ -408,7 +416,7 @@ const char *gst_master_pipeline_select_encoder(const char *requested_encoder, co
 			"nvh264enc", "nvcudah264enc", "vah264enc", "vaapih264enc", "qsvh264enc", "v4l2h264enc", "vtenc_h264_hw", "x264enc", NULL
 		};
 		static const char *const nix_h265_priority[] = {
-			"nvh265enc", "vah265enc", "qsvh265enc", "x265enc", "x264enc", NULL
+			"nvh265enc", "vah265enc", "qsvh265enc", "x265enc", NULL
 		};
 		const char *const *nix_priority = is_h265 ? nix_h265_priority : nix_h264_priority;
 		for (int i = 0; nix_priority[i] != NULL; i++)
@@ -2727,17 +2735,18 @@ static void hub_obs_audio_callback(void *param, size_t mix_idx, struct audio_dat
 static void hub_ensure_obs_audio_connected(gst_master_pipeline_t *hub)
 {
 	if (!hub || g_atomic_int_get(&hub->destroying)) return;
+
+	audio_t *audio = obs_get_audio();
+	if (!audio) return;
+	struct obs_audio_info oai;
+	if (!obs_get_audio_info(&oai)) return;
+
 	g_mutex_lock(&hub->pts_mutex);
 	bool already = hub->obs_audio_connected;
 	if (!already)
 		hub->obs_audio_connected = true;
 	g_mutex_unlock(&hub->pts_mutex);
 	if (already) return;
-
-	audio_t *audio = obs_get_audio();
-	if (!audio) return;
-	struct obs_audio_info oai;
-	if (!obs_get_audio_info(&oai)) return;
 
 	struct audio_convert_info conv;
 	memset(&conv, 0, sizeof(conv));
@@ -3191,17 +3200,29 @@ static void hub_update_track_counts(gst_master_pipeline_t *hub,
 		master_wake_state_worker_locked(hub, HUB_TRACK_VIDEO);
 	}
 	if (d_opus != 0) {
-		int next = hub->tracks[HUB_TRACK_OPUS].active_subs + d_opus;
+		int prev = hub->tracks[HUB_TRACK_OPUS].active_subs;
+		int next = prev + d_opus;
 		if (next < 0) next = 0;
 		hub->tracks[HUB_TRACK_OPUS].active_subs = next;
 		hub_state_ctrl_on_active_changed(&hub->tracks[HUB_TRACK_OPUS].ctrl, next);
+		if (prev == 0 && next > 0) {
+			g_mutex_lock(&hub->pts_mutex);
+			hub_audio_pts_init(&hub->audio_pts[HUB_AUDIO_OPUS]);
+			g_mutex_unlock(&hub->pts_mutex);
+		}
 		master_wake_state_worker_locked(hub, HUB_TRACK_OPUS);
 	}
 	if (d_aac != 0) {
-		int next = hub->tracks[HUB_TRACK_AAC].active_subs + d_aac;
+		int prev = hub->tracks[HUB_TRACK_AAC].active_subs;
+		int next = prev + d_aac;
 		if (next < 0) next = 0;
 		hub->tracks[HUB_TRACK_AAC].active_subs = next;
 		hub_state_ctrl_on_active_changed(&hub->tracks[HUB_TRACK_AAC].ctrl, next);
+		if (prev == 0 && next > 0) {
+			g_mutex_lock(&hub->pts_mutex);
+			hub_audio_pts_init(&hub->audio_pts[HUB_AUDIO_AAC]);
+			g_mutex_unlock(&hub->pts_mutex);
+		}
 		master_wake_state_worker_locked(hub, HUB_TRACK_AAC);
 	}
 	g_mutex_unlock(&hub->state_mutex);
@@ -3306,6 +3327,7 @@ void gst_master_pipeline_set_subscriber_active(gst_master_pipeline_t *hub, gst_h
 		g_mutex_lock(&sub->lock);
 		hub_recov_invalidate(&sub->recov);
 		sub->has_video_base = false;
+		sub->branch_base_rt = 0;
 		sub->has_audio_base = false;
 		g_mutex_unlock(&sub->lock);
 		if (active && wants_video)
@@ -3486,6 +3508,26 @@ static void hub_quarantine_subscriber(gst_master_pipeline_t *hub, gst_hub_subscr
 	}
 }
 
+static uint64_t get_branch_running_time_for_appsrc(GstElement *vsrc)
+{
+	if (!vsrc) return 0;
+	GstElement *top = GST_ELEMENT(gst_object_ref(vsrc));
+	while (top) {
+		GstObject *parent = gst_object_get_parent(GST_OBJECT(top));
+		if (!parent) break;
+		if (GST_IS_ELEMENT(parent)) {
+			gst_object_unref(top);
+			top = GST_ELEMENT(parent);
+		} else {
+			gst_object_unref(parent);
+			break;
+		}
+	}
+	GstClockTime rt = top ? gst_element_get_current_running_time(top) : GST_CLOCK_TIME_NONE;
+	if (top) gst_object_unref(top);
+	return GST_CLOCK_TIME_IS_VALID(rt) ? (uint64_t)rt : 0;
+}
+
 static void dispatch_video_sample(gst_master_pipeline_t *hub, GstSample *sample, bool had_drop)
 {
 	GstBuffer *orig = gst_sample_get_buffer(sample);
@@ -3580,6 +3622,7 @@ static void dispatch_video_sample(gst_master_pipeline_t *hub, GstSample *sample,
 		hub_pts_mode_t pmode = sub->pts_mode;
 		bool has_base = sub->has_video_base;
 		uint64_t base_pts = sub->video_base_pts;
+		uint64_t branch_base_rt = sub->branch_base_rt;
 		g_mutex_unlock(&sub->lock);
 
 		if (!vsrc)
@@ -3643,17 +3686,21 @@ static void dispatch_video_sample(gst_master_pipeline_t *hub, GstSample *sample,
 			goto finish_sub;
 		}
 
-		if (pmode == HUB_PTS_REBASE_ZERO && GST_CLOCK_TIME_IS_VALID(pts)) {
+		if ((pmode == HUB_PTS_REBASE_ZERO || pmode == HUB_PTS_REBASE_BRANCH_RT) &&
+		    GST_CLOCK_TIME_IS_VALID(pts)) {
 			if (!has_base) {
-				base_pts = pts;
+				base_pts = (GST_CLOCK_TIME_IS_VALID(dts) && dts < pts) ? dts : pts;
+				branch_base_rt = (pmode == HUB_PTS_REBASE_BRANCH_RT)
+					? get_branch_running_time_for_appsrc(vsrc) : 0;
 				g_mutex_lock(&sub->lock);
 				sub->has_video_base = true;
 				sub->video_base_pts = base_pts;
+				sub->branch_base_rt = branch_base_rt;
 				g_mutex_unlock(&sub->lock);
 			}
-			GST_BUFFER_PTS(out) = (pts >= base_pts) ? (pts - base_pts) : 0;
+			GST_BUFFER_PTS(out) = branch_base_rt + ((pts >= base_pts) ? (pts - base_pts) : 0);
 			if (GST_CLOCK_TIME_IS_VALID(dts))
-				GST_BUFFER_DTS(out) = (dts >= base_pts) ? (dts - base_pts) : 0;
+				GST_BUFFER_DTS(out) = branch_base_rt + ((dts >= base_pts) ? (dts - base_pts) : 0);
 		}
 
 		if (caps)
@@ -3704,7 +3751,7 @@ static void dispatch_video_sample(gst_master_pipeline_t *hub, GstSample *sample,
 		} else if (flow < 0) {
 			hub_quarantine_subscriber(hub, sub, gst_flow_get_name(flow), false);
 		} else if (quarantine) {
-			hub_quarantine_subscriber(hub, sub, "push budget exceeded (>500us)", false);
+			hub_quarantine_subscriber(hub, sub, "push budget exceeded (>5ms)", false);
 		}
 
 finish_sub:
@@ -3751,12 +3798,21 @@ static void dispatch_audio_sample(gst_master_pipeline_t *hub, hub_track_t track,
 		hub_pts_mode_t pmode = sub->pts_mode;
 		bool has_vbase = sub->has_video_base;
 		uint64_t vbase = sub->video_base_pts;
+		uint64_t branch_base_rt = sub->branch_base_rt;
 		g_mutex_unlock(&sub->lock);
 
 		if (!asrc) goto finish_asub;
 
+		bool do_rebase = (pmode == HUB_PTS_REBASE_ZERO || pmode == HUB_PTS_REBASE_BRANCH_RT);
+
+		/* Drop early audio until the first video recovery IDR locks the base timestamp */
+		if (do_rebase && !has_vbase) {
+			gst_object_unref(asrc);
+			goto finish_asub;
+		}
+
 		/* Encoded branch audio anchor: drop ending <= base_pts or overlapping */
-		if (pmode == HUB_PTS_REBASE_ZERO && has_vbase && GST_CLOCK_TIME_IS_VALID(pts)) {
+		if (do_rebase && has_vbase && GST_CLOCK_TIME_IS_VALID(pts)) {
 			uint64_t end_pts = GST_CLOCK_TIME_IS_VALID(dur) ? (pts + dur) : pts;
 			if (end_pts <= vbase || pts < vbase) {
 				gst_object_unref(asrc);
@@ -3772,8 +3828,8 @@ static void dispatch_audio_sample(gst_master_pipeline_t *hub, hub_track_t track,
 		if (had_drop)
 			GST_BUFFER_FLAG_SET(out, GST_BUFFER_FLAG_DISCONT);
 
-		if (pmode == HUB_PTS_REBASE_ZERO && has_vbase && GST_CLOCK_TIME_IS_VALID(pts)) {
-			uint64_t rel = (pts >= vbase) ? (pts - vbase) : 0;
+		if (do_rebase && has_vbase && GST_CLOCK_TIME_IS_VALID(pts)) {
+			uint64_t rel = branch_base_rt + ((pts >= vbase) ? (pts - vbase) : 0);
 			GST_BUFFER_PTS(out) = rel;
 			GST_BUFFER_DTS(out) = rel;
 		}
@@ -4425,10 +4481,10 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 	hub_disconnect_obs_audio(hub);
 
 	/* Detach any remaining v4.4 subscribers */
-	while (hub->subscribers)
+	while (true)
 	{
 		g_mutex_lock(&hub->sub_mutex);
-		gst_hub_subscriber_t *sub = (hub->subscribers->len > 0)
+		gst_hub_subscriber_t *sub = (hub->subscribers && hub->subscribers->len > 0)
 			? gst_hub_subscriber_ref(g_ptr_array_index(hub->subscribers, 0))
 			: NULL;
 		g_mutex_unlock(&hub->sub_mutex);

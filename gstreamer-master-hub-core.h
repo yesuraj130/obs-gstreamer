@@ -28,7 +28,7 @@ extern "C" {
 #define HUB_OPUS_DRAIN_QUOTA         4
 #define HUB_AAC_DRAIN_QUOTA          4
 
-#define HUB_PUSH_BUDGET_US           500
+#define HUB_PUSH_BUDGET_US           5000
 #define HUB_PUSH_BUDGET_NS           ((uint64_t)HUB_PUSH_BUDGET_US * 1000ULL)
 #define HUB_OVERRUN_CONSEC_LIMIT     3
 #define HUB_OVERRUN_WINDOW_LIMIT     10

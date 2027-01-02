@@ -1214,8 +1214,8 @@ private:
  * -------------------------------------------------------------------------- */
 class GstDestinationDetailDialog : public QDialog {
 public:
-	GstDestinationDetailDialog(std::shared_ptr<GstDestination> dest, QWidget *parent = nullptr)
-		: QDialog(parent), m_dest(dest)
+	GstDestinationDetailDialog(std::shared_ptr<GstDestination> dest, QWidget *parent = nullptr, const std::string &videoCodec = "h264")
+		: QDialog(parent), m_dest(dest), m_videoCodec(videoCodec)
 	{
 		setWindowTitle(QString("Edit Destination: %1").arg(QString::fromStdString(dest->name)));
 		resize(500, 320);
@@ -1310,7 +1310,14 @@ public:
 		});
 		connect(btnCopyPipe, &QPushButton::clicked, [this]() {
 			QString u = m_rtspUrlDisplay->text().trimmed();
-			QString pipe = QString("rtspsrc location=\"%1\" latency=0 buffer-mode=none ! rtph264depay ! h264parse ! d3d11h264dec ! video.").arg(u);
+			bool isH265 = (m_videoCodec == "h265");
+			QString depay = isH265 ? "rtph265depay ! h265parse" : "rtph264depay ! h264parse";
+#ifdef _WIN32
+			QString dec = isH265 ? "d3d11h265dec" : "d3d11h264dec";
+#else
+			QString dec = "decodebin";
+#endif
+			QString pipe = QString("rtspsrc location=\"%1\" latency=0 buffer-mode=none ! %2 ! %3 ! video.").arg(u, depay, dec);
 			QGuiApplication::clipboard()->setText(pipe);
 		});
 
@@ -1401,13 +1408,20 @@ public:
 			QString p = m_tcpPortEdit->text().trimmed();
 			if (p.isEmpty()) p = "5000";
 			QString fmt = m_tcpFormatCombo->currentData().toString();
+			bool isH265 = (m_videoCodec == "h265");
+			QString parser = isH265 ? "h265parse" : "h264parse";
+#ifdef _WIN32
+			QString dec = isH265 ? "d3d11h265dec" : "d3d11h264dec";
+#else
+			QString dec = "decodebin";
+#endif
 			QString pipe;
 			if (fmt == "raw") {
-				pipe = QString("tcpclientsrc host=%1 port=%2 ! h264parse ! d3d11h264dec ! video.").arg(h, p);
+				pipe = QString("tcpclientsrc host=%1 port=%2 ! %3 ! %4 ! video.").arg(h, p, parser, dec);
 			} else if (fmt == "gdp") {
-				pipe = QString("tcpclientsrc host=%1 port=%2 ! gdpdepay ! h264parse ! d3d11h264dec ! video.").arg(h, p);
+				pipe = QString("tcpclientsrc host=%1 port=%2 ! gdpdepay ! %3 ! %4 ! video.").arg(h, p, parser, dec);
 			} else {
-				pipe = QString("tcpclientsrc host=%1 port=%2 ! tsdemux ! h264parse ! d3d11h264dec ! video.").arg(h, p);
+				pipe = QString("tcpclientsrc host=%1 port=%2 ! tsdemux ! %3 ! %4 ! video.").arg(h, p, parser, dec);
 			}
 			QGuiApplication::clipboard()->setText(pipe);
 		});
@@ -1602,6 +1616,7 @@ private:
 	}
 
 	std::shared_ptr<GstDestination> m_dest;
+	std::string m_videoCodec;
 	QLineEdit *m_nameEdit;
 	QComboBox *m_typeCombo;
 	QCheckBox *m_autostartCheck;
@@ -1898,9 +1913,11 @@ private:
 			else
 				m_encoderCombo->addItem("AMD AMF H.265 (amfh265enc)", "amfh265enc");
 
-			if (gst_master_pipeline_element_available("vah265enc") ||
-			    gst_master_pipeline_element_available("vaapih265enc"))
-				m_encoderCombo->addItem("VAAPI GPU H.265 (Detected)", "vah265enc");
+			const char *va265 = gst_master_pipeline_element_available("vah265enc")
+				? "vah265enc"
+				: (gst_master_pipeline_element_available("vaapih265enc") ? "vaapih265enc" : NULL);
+			if (va265)
+				m_encoderCombo->addItem("VAAPI GPU H.265 (Detected)", va265);
 			else
 				m_encoderCombo->addItem("VAAPI GPU H.265 (vah265enc)", "vah265enc");
 
@@ -1929,11 +1946,13 @@ private:
 			else
 				m_encoderCombo->addItem("AMD AMF (amfh264enc)", "amfh264enc");
 
-			if (gst_master_pipeline_element_available("vah264enc") ||
-			    gst_master_pipeline_element_available("vaapih264enc"))
-				m_encoderCombo->addItem("VAAPI GPU (Detected)", "vaapih264enc");
+			const char *va264 = gst_master_pipeline_element_available("vah264enc")
+				? "vah264enc"
+				: (gst_master_pipeline_element_available("vaapih264enc") ? "vaapih264enc" : NULL);
+			if (va264)
+				m_encoderCombo->addItem("VAAPI GPU (Detected)", va264);
 			else
-				m_encoderCombo->addItem("VAAPI GPU (vaapih264enc)", "vaapih264enc");
+				m_encoderCombo->addItem("VAAPI GPU (vah264enc)", "vah264enc");
 
 			if (gst_master_pipeline_element_available("mfh264enc"))
 				m_encoderCombo->addItem("MediaFoundation H.264 (Detected)", "mfh264enc");
@@ -2183,7 +2202,7 @@ private:
 	void editDestination(int idx)
 	{
 		if (idx < 0 || idx >= (int)m_hub->destinations.size()) return;
-		GstDestinationDetailDialog dlg(m_hub->destinations[idx], this);
+		GstDestinationDetailDialog dlg(m_hub->destinations[idx], this, m_codecCombo->currentData().toString().toStdString());
 		if (dlg.exec() == QDialog::Accepted) {
 			export_dock_status_json();
 			refreshDestList();
@@ -2205,7 +2224,7 @@ private:
 		int newRow = (int)m_hub->destinations.size() - 1;
 		m_destList->setCurrentRow(newRow);
 
-		GstDestinationDetailDialog dlg(dest, this);
+		GstDestinationDetailDialog dlg(dest, this, m_codecCombo->currentData().toString().toStdString());
 		if (dlg.exec() == QDialog::Accepted) {
 			export_dock_status_json();
 			refreshDestList();
@@ -2367,6 +2386,11 @@ public:
 			openDetailDialog(row);
 		});
 
+		m_statusTimer = new QTimer(this);
+		m_statusTimer->setInterval(1000);
+		connect(m_statusTimer, &QTimer::timeout, this, &GstMasterDockWidget::pollActiveBranches);
+		m_statusTimer->start();
+
 		refreshList();
 	}
 
@@ -2434,11 +2458,40 @@ private:
 		if (row >= 0) openDetailDialog(row);
 	}
 
+	void pollActiveBranches()
+	{
+		if (m_modalOpen) return;
+		bool anyStopped = false;
+		for (auto &hub : g_master_hubs) {
+			for (auto &dest : hub->destinations) {
+				if (!dest->is_active) continue;
+				bool stillActive = false;
+				if (dest->type == DEST_TYPE_WEBRTC) {
+					stillActive = dest->webrtc_branch && gst_webrtc_branch_is_active(dest->webrtc_branch);
+				} else {
+					gst_hub_branch_t *br = get_dest_hub_branch(dest.get());
+					stillActive = br && gst_render_hub_is_branch_active(br);
+				}
+				if (!stillActive) {
+					blog(LOG_WARNING, "[obs-gstreamer-dock] Destination '%s' stopped or quarantined; synchronizing dock state",
+						dest->name.c_str());
+					stop_destination(hub.get(), dest.get());
+					anyStopped = true;
+				}
+			}
+		}
+		if (anyStopped) {
+			refreshList();
+		}
+	}
+
 	void openDetailDialog(int row)
 	{
 		if (row < 0 || row >= (int)g_master_hubs.size()) return;
+		m_modalOpen = true;
 		GstMasterDetailDialog dlg(g_master_hubs[row], this);
 		dlg.exec();
+		m_modalOpen = false;
 		export_dock_status_json();
 		refreshList();
 	}
@@ -2496,6 +2549,8 @@ private:
 	}
 
 	QListWidget *m_hubList;
+	QTimer *m_statusTimer = nullptr;
+	bool m_modalOpen = false;
 };
 
 static bool pipeline_targets_local_rtsp(const char *pipeline, const std::string &port, const std::string &mount)

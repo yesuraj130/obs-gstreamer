@@ -630,6 +630,8 @@ struct gstreamer_webrtc *gstreamer_webrtc_create(obs_output_t *output, obs_data_
 	struct gstreamer_webrtc *webrtc = g_new0(struct gstreamer_webrtc, 1);
 	g_atomic_ref_count_init(&webrtc->ref_count);
 	g_mutex_init(&webrtc->lock);
+	g_cond_init(&webrtc->cb_drain_cond);
+	hub_cb_acct_init(&webrtc->cb_acct);
 	webrtc->name = g_strdup(output ? obs_output_get_name(output) : "WebRTC");
 	const char *stun = settings ? obs_data_get_string(settings, "webrtc_stun_server") : NULL;
 	const char *turn = settings ? obs_data_get_string(settings, "webrtc_turn_server") : NULL;
@@ -679,18 +681,30 @@ struct gstreamer_webrtc *gstreamer_webrtc_create(obs_output_t *output, obs_data_
 
 	configure_whep_sink(webrtc, webrtc->whepsink, webrtc->stun_server, webrtc->turn_server);
 
+	g_mutex_lock(&webrtc->lock);
+	hub_cb_acct_attach_source(&webrtc->cb_acct);
 	webrtc->consumer_added_id = g_signal_connect_data(
 		webrtc->whepsink, "consumer-added",
 		G_CALLBACK(on_consumer_added),
 		gstreamer_webrtc_ref(webrtc), gstreamer_webrtc_closure_unref, 0);
+	hub_cb_acct_attach_source(&webrtc->cb_acct);
 	webrtc->consumer_removed_id = g_signal_connect_data(
 		webrtc->whepsink, "consumer-removed",
 		G_CALLBACK(on_consumer_removed),
 		gstreamer_webrtc_ref(webrtc), gstreamer_webrtc_closure_unref, 0);
+	g_mutex_unlock(&webrtc->lock);
 
 	GstBus *bus = gst_element_get_bus(webrtc->pipe);
-	webrtc->bus_watch_id = gst_bus_add_watch(bus, bus_callback, webrtc);
-	gst_object_unref(bus);
+	if (bus) {
+		GSource *bsrc = gst_bus_create_watch(bus);
+		g_mutex_lock(&webrtc->lock);
+		hub_cb_acct_attach_source(&webrtc->cb_acct);
+		webrtc->bus_source = bsrc;
+		g_mutex_unlock(&webrtc->lock);
+		g_source_set_callback(bsrc, (GSourceFunc)bus_callback, gstreamer_webrtc_ref(webrtc), gstreamer_webrtc_bus_destroy);
+		g_source_attach(bsrc, NULL);
+		gst_object_unref(bus);
+	}
 
 	if (gst_element_set_state(webrtc->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
 		if (error)
