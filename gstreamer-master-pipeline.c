@@ -3405,6 +3405,7 @@ static void hub_spsc_enqueue(gst_master_pipeline_t *hub, hub_track_t track, GstS
 typedef struct {
 	gst_master_pipeline_t *hub;
 	hub_track_t            track;
+	bool                   has_dropped_prop;
 } hub_appsink_ctx_t;
 
 static GstFlowReturn master_appsink_new_sample(GstAppSink *appsink, gpointer user_data)
@@ -3422,8 +3423,10 @@ static GstFlowReturn master_appsink_new_sample(GstAppSink *appsink, gpointer use
 	if (!sample)
 		return GST_FLOW_OK;
 
-	/* Compare gst_app_sink_get_dropped() delta on every new_sample() */
-	guint64 dropped_now = gst_app_sink_get_dropped(appsink);
+	/* Compare GstAppSink "dropped" property (GStreamer 1.28+) delta on every new_sample() */
+	guint64 dropped_now = 0;
+	if (ctx->has_dropped_prop)
+		g_object_get(G_OBJECT(appsink), "dropped", &dropped_now, NULL);
 	hub_track_state_t *ts = &hub->tracks[ctx->track];
 	if (dropped_now > ts->last_appsink_dropped) {
 		uint64_t delta = dropped_now - ts->last_appsink_dropped;
@@ -3458,6 +3461,7 @@ static void attach_master_appsink_callbacks(gst_master_pipeline_t *hub, hub_trac
 	hub_appsink_ctx_t *ctx = g_new0(hub_appsink_ctx_t, 1);
 	ctx->hub = hub;
 	ctx->track = track;
+	ctx->has_dropped_prop = (g_object_class_find_property(G_OBJECT_GET_CLASS(appsink), "dropped") != NULL);
 	GstAppSinkCallbacks cbs = { 0 };
 	cbs.new_sample = master_appsink_new_sample;
 	gst_app_sink_set_callbacks(GST_APP_SINK(appsink), &cbs, ctx, hub_appsink_ctx_destroy);
