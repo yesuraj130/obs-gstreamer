@@ -99,6 +99,7 @@ sources = [
   'gstreamer-encoder-callback.c',
   'gstreamer-output-callback.c',
   'gstreamer-filter-callback.c',
+  'gstreamer-master-hub-core.c',
   'gstreamer-master-pipeline.c',
   'gstreamer-rtspserver.c',
   'gstreamer-filter.c',

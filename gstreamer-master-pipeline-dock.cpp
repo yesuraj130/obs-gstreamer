@@ -101,7 +101,12 @@ enum DestinationType {
 	DEST_TYPE_RTSP = 0,
 	DEST_TYPE_WEBRTC,
 	DEST_TYPE_CUSTOM,
-	DEST_TYPE_TCPSERVERSINK
+	DEST_TYPE_TCPSERVERSINK,
+	DEST_TYPE_RTMP,
+	DEST_TYPE_SRT_LISTENER,
+	DEST_TYPE_SRT_CALLER,
+	DEST_TYPE_UDP_TS,
+	DEST_TYPE_RECORD_MKV
 };
 
 struct GstDestination {
@@ -110,6 +115,11 @@ struct GstDestination {
 	bool enabled;
 	bool autostart;
 	bool is_active;
+
+	/* Shared audio / decode options (v4.4) */
+	int audio_mode;               /* HUB_SUB_AUDIO_NONE / OPUS / AAC (RTSP, MKV) */
+	bool enable_audio;            /* AAC toggle (RTMP, SRT Listener/Caller, UDP TS) */
+	bool custom_decode_video;     /* Optional decodebin for Custom video-only branch */
 
 	/* RTSP specifics */
 	std::string rtsp_port;
@@ -134,12 +144,34 @@ struct GstDestination {
 	std::string tcp_format;       /* "gdp", "mpegts", "raw" */
 	struct gst_hub_branch *tcp_branch;
 
+	/* RTMP Push specifics (H.264 ONLY) */
+	std::string rtmp_url;
+	struct gst_hub_branch *rtmp_branch;
+
+	/* SRT Listener / Caller specifics */
+	std::string srt_uri;
+	int srt_latency_ms;
+	struct gst_hub_branch *srt_listener_branch;
+	struct gst_hub_branch *srt_caller_branch;
+
+	/* UDP / Multicast TS specifics */
+	std::string udp_host;
+	int udp_port;
+	struct gst_hub_branch *udp_branch;
+
+	/* Local Record (MKV) specifics */
+	std::string mkv_path;
+	struct gst_hub_branch *mkv_branch;
+
 	GstDestination()
 		: type(DEST_TYPE_RTSP),
 		  name("New Destination"),
 		  enabled(true),
 		  autostart(false),
 		  is_active(false),
+		  audio_mode(HUB_SUB_AUDIO_AAC),
+		  enable_audio(true),
+		  custom_decode_video(false),
 		  rtsp_port("8554"),
 		  rtsp_mount("/live"),
 		  rtsp_pipeline(DEFAULT_RTSP_PIPELINE),
@@ -154,7 +186,18 @@ struct GstDestination {
 		  tcp_host("0.0.0.0"),
 		  tcp_port("5000"),
 		  tcp_format("gdp"),
-		  tcp_branch(nullptr)
+		  tcp_branch(nullptr),
+		  rtmp_url(""),
+		  rtmp_branch(nullptr),
+		  srt_uri("srt://0.0.0.0:9000?mode=listener"),
+		  srt_latency_ms(120),
+		  srt_listener_branch(nullptr),
+		  srt_caller_branch(nullptr),
+		  udp_host("239.255.0.1"),
+		  udp_port(5004),
+		  udp_branch(nullptr),
+		  mkv_path(""),
+		  mkv_branch(nullptr)
 	{
 	}
 };
@@ -224,6 +267,155 @@ static void refresh_dock_table();
 /* --------------------------------------------------------------------------
  * Persistence & Telemetry Helpers
  * -------------------------------------------------------------------------- */
+static const char *dest_type_label(DestinationType t)
+{
+	switch (t) {
+	case DEST_TYPE_RTSP:         return "RTSP";
+	case DEST_TYPE_WEBRTC:       return "WebRTC";
+	case DEST_TYPE_CUSTOM:       return "Custom";
+	case DEST_TYPE_TCPSERVERSINK:return "TCP";
+	case DEST_TYPE_RTMP:         return "RTMP";
+	case DEST_TYPE_SRT_LISTENER: return "SRT-L";
+	case DEST_TYPE_SRT_CALLER:   return "SRT-C";
+	case DEST_TYPE_UDP_TS:       return "UDP-TS";
+	case DEST_TYPE_RECORD_MKV:   return "MKV";
+	default:                     return "Unknown";
+	}
+}
+
+static gst_master_pipeline_t *get_master_pipe_ptr(const GstMasterHub *hub)
+{
+	if (!hub)
+		return nullptr;
+	if (hub->active_render_cb)
+		return gst_render_callback_get_pipeline(hub->active_render_cb);
+	if (hub->active_encoder_cb)
+		return gst_encoder_callback_get_pipeline(hub->active_encoder_cb);
+	if (hub->active_output_cb)
+		return gst_output_callback_get_pipeline(hub->active_output_cb);
+	if (hub->active_filter_cb)
+		return gst_filter_callback_get_pipeline(hub->active_filter_cb);
+	return nullptr;
+}
+
+static gst_hub_branch_t *get_dest_hub_branch(const GstDestination *d)
+{
+	if (!d)
+		return nullptr;
+	switch (d->type) {
+	case DEST_TYPE_RTSP:         return d->rtsp_branch;
+	case DEST_TYPE_CUSTOM:       return d->custom_branch;
+	case DEST_TYPE_TCPSERVERSINK:return d->tcp_branch;
+	case DEST_TYPE_RTMP:         return d->rtmp_branch;
+	case DEST_TYPE_SRT_LISTENER: return d->srt_listener_branch;
+	case DEST_TYPE_SRT_CALLER:   return d->srt_caller_branch;
+	case DEST_TYPE_UDP_TS:       return d->udp_branch;
+	case DEST_TYPE_RECORD_MKV:   return d->mkv_branch;
+	default:                     return nullptr;
+	}
+}
+
+static int get_dest_client_count(const GstDestination *d)
+{
+	if (!d || !d->is_active)
+		return 0;
+	if (d->type == DEST_TYPE_WEBRTC && d->webrtc_branch)
+		return gst_webrtc_branch_get_viewer_count(d->webrtc_branch);
+	gst_hub_branch_t *br = get_dest_hub_branch(d);
+	return br ? gst_render_hub_get_branch_client_count(br) : 0;
+}
+
+static const char *get_dest_state_name(const GstDestination *d)
+{
+	if (!d || !d->is_active)
+		return "STOPPED";
+	if (d->type == DEST_TYPE_WEBRTC)
+		return (d->webrtc_branch && gst_webrtc_branch_is_active(d->webrtc_branch)) ? "LISTENING" : "STOPPED";
+	gst_hub_branch_t *br = get_dest_hub_branch(d);
+	return br ? gst_render_hub_get_branch_state_name(br) : "STOPPED";
+}
+
+static uint32_t get_dest_reconnect_delay_ms(const GstDestination *d)
+{
+	if (!d || !d->is_active)
+		return 0;
+	gst_hub_branch_t *br = get_dest_hub_branch(d);
+	return br ? gst_render_hub_get_branch_reconnect_delay_ms(br) : 0;
+}
+
+static QString dest_target_string(const GstDestination *dest)
+{
+	if (!dest)
+		return QString();
+	if (dest->type == DEST_TYPE_RTSP) {
+		QString p = QString::fromStdString(dest->rtsp_port).trimmed();
+		if (p.isEmpty()) p = "8554";
+		QString m = QString::fromStdString(dest->rtsp_mount).trimmed();
+		if (m.isEmpty()) m = "/live";
+		if (!m.startsWith('/')) m.prepend('/');
+		return QString("rtsp://127.0.0.1:%1%2").arg(p, m);
+	}
+	if (dest->type == DEST_TYPE_WEBRTC) {
+		return QString("WHEP Port %1").arg(QString::fromStdString(dest->webrtc_port));
+	}
+	if (dest->type == DEST_TYPE_TCPSERVERSINK) {
+		QString h = QString::fromStdString(dest->tcp_host).trimmed();
+		if (h.isEmpty() || h == "0.0.0.0") h = "127.0.0.1";
+		QString p = QString::fromStdString(dest->tcp_port).trimmed();
+		if (p.isEmpty()) p = "5000";
+		return QString("tcp://%1:%2").arg(h, p);
+	}
+	if (dest->type == DEST_TYPE_RTMP) {
+		return dest->rtmp_url.empty() ? QString("(No RTMP URL)") : QString::fromStdString(dest->rtmp_url);
+	}
+	if (dest->type == DEST_TYPE_SRT_LISTENER || dest->type == DEST_TYPE_SRT_CALLER) {
+		return dest->srt_uri.empty() ? QString("(No SRT URI)") : QString::fromStdString(dest->srt_uri);
+	}
+	if (dest->type == DEST_TYPE_UDP_TS) {
+		QString h = QString::fromStdString(dest->udp_host).trimmed();
+		if (h.isEmpty()) h = "239.255.0.1";
+		return QString("udp://%1:%2").arg(h).arg(dest->udp_port > 0 ? dest->udp_port : 5004);
+	}
+	if (dest->type == DEST_TYPE_RECORD_MKV) {
+		return dest->mkv_path.empty() ? QString("(No MKV Path)") : QString::fromStdString(dest->mkv_path);
+	}
+	return dest->custom_decode_video ? QString("Custom Pipeline (Decoded)") : QString("Custom Pipeline");
+}
+
+static QString dest_status_string(const GstDestination *dest, int *clientsOut = nullptr)
+{
+	int clients = get_dest_client_count(dest);
+	if (clientsOut) *clientsOut = clients;
+	if (!dest || !dest->is_active)
+		return QString("Stopped");
+
+	if (dest->type == DEST_TYPE_TCPSERVERSINK || dest->type == DEST_TYPE_RTSP || dest->type == DEST_TYPE_SRT_LISTENER) {
+		return QString("Running (%1 client%2)").arg(clients).arg(clients == 1 ? "" : "s");
+	}
+	if (dest->type == DEST_TYPE_WEBRTC) {
+		return QString("Running (%1 viewer%2)").arg(clients).arg(clients == 1 ? "" : "s");
+	}
+	if (dest->type == DEST_TYPE_RTMP || dest->type == DEST_TYPE_SRT_CALLER) {
+		const char *st = get_dest_state_name(dest);
+		uint32_t delayMs = get_dest_reconnect_delay_ms(dest);
+		if (strcmp(st, "BACKOFF") == 0 && delayMs > 0)
+			return QString("Reconnecting (%1 ms)").arg(delayMs);
+		return QString::fromLatin1(st);
+	}
+	return QString("Running");
+}
+
+static QJsonObject latency_snap_to_json(const hub_latency_snapshot_t &snap)
+{
+	QJsonObject obj;
+	obj["p50_us"] = (qint64)(snap.p50_ns / 1000ULL);
+	obj["p95_us"] = (qint64)(snap.p95_ns / 1000ULL);
+	obj["p99_us"] = (qint64)(snap.p99_ns / 1000ULL);
+	obj["max_us"] = (qint64)(snap.max_ns / 1000ULL);
+	obj["count"] = (qint64)snap.total_count;
+	return obj;
+}
+
 static void export_dock_status_json()
 {
 	QJsonArray hubsArray;
@@ -240,16 +432,77 @@ static void export_dock_status_json()
 		hubObj["gpu_buffer_slots"] = hub->gpu_buffer_slots;
 		hubObj["is_active"] = hub->is_active || is_hub_pipeline_active(hub.get());
 
+		gst_master_pipeline_t *pipe = get_master_pipe_ptr(hub.get());
+		if (pipe) {
+			gst_master_telemetry_t tel = {};
+			gst_master_pipeline_get_telemetry(pipe, &tel);
+
+			QJsonObject telObj;
+			telObj["master_video_active"] = tel.master_video_active;
+			telObj["master_opus_active"] = tel.master_opus_active;
+			telObj["master_aac_active"] = tel.master_aac_active;
+			telObj["video_codec"] = QString::fromLatin1(tel.video_codec);
+			telObj["video_encoder"] = QString::fromLatin1(tel.video_encoder);
+			telObj["aac_encoder"] = QString::fromLatin1(tel.aac_encoder);
+			telObj["active_video_subs"] = tel.active_video_subs;
+			telObj["active_opus_subs"] = tel.active_opus_subs;
+			telObj["active_aac_subs"] = tel.active_aac_subs;
+
+			static const char *kTrackNames[HUB_TRACK_COUNT] = { "video", "opus", "aac" };
+			QJsonObject tracksObj;
+			for (int t = 0; t < HUB_TRACK_COUNT; t++) {
+				QJsonObject tr;
+				tr["queue_depth"] = (qint64)tel.queue_depth[t];
+				tr["queue_peak"] = (qint64)tel.queue_peak[t];
+				tr["queue_drops"] = (qint64)tel.queue_drops[t];
+				tr["appsink_dropped_delta"] = (qint64)tel.appsink_dropped_delta[t];
+				tr["residence"] = latency_snap_to_json(tel.residence[t]);
+				tracksObj[kTrackNames[t]] = tr;
+			}
+			telObj["tracks"] = tracksObj;
+			telObj["enqueue_latency"] = latency_snap_to_json(tel.enqueue_latency);
+			telObj["dispatch_latency"] = latency_snap_to_json(tel.dispatch_latency);
+
+			QJsonObject audioDropsObj;
+			audioDropsObj["opus"] = (qint64)tel.master_audio_drop_count[HUB_AUDIO_OPUS];
+			audioDropsObj["aac"] = (qint64)tel.master_audio_drop_count[HUB_AUDIO_AAC];
+			telObj["master_audio_drop_count"] = audioDropsObj;
+
+			QJsonObject audioDropDurObj;
+			audioDropDurObj["opus"] = (qint64)tel.dropped_audio_duration_ns[HUB_AUDIO_OPUS];
+			audioDropDurObj["aac"] = (qint64)tel.dropped_audio_duration_ns[HUB_AUDIO_AAC];
+			telObj["dropped_audio_duration_ns"] = audioDropDurObj;
+
+			telObj["deep_copy_fallback_count"] = (qint64)tel.deep_copy_fallback_count;
+			telObj["idr_recovery_count"] = (qint64)tel.idr_recovery_count;
+			telObj["time_waiting_for_idr_ms"] = (qint64)tel.time_waiting_for_idr_ms;
+			telObj["ps_validation_reject_count"] = (qint64)tel.ps_validation_reject_count;
+			telObj["retained_bundles"] = tel.retained_bundles;
+			telObj["worker_slots_occupied"] = tel.worker_slots_occupied;
+			telObj["hung_worker_count"] = tel.hung_worker_count;
+			telObj["teardown_stuck_count"] = (qint64)tel.teardown_stuck_count;
+			telObj["teardown_overflow_count"] = (qint64)tel.teardown_overflow_count;
+			telObj["max_teardown_ms"] = (qint64)tel.max_teardown_ms;
+			telObj["audio_domain_checked"] = tel.audio_domain_checked;
+			telObj["audio_domain_offset_ns"] = (qint64)tel.audio_domain_offset_ns;
+			hubObj["telemetry"] = telObj;
+		}
+
 		QJsonArray destsArray;
 		for (const auto &d : hub->destinations) {
 			QJsonObject dObj;
+			int clients = get_dest_client_count(d.get());
 			dObj["name"] = QString::fromStdString(d->name);
-			dObj["type"] = (d->type == DEST_TYPE_RTSP) ? "RTSP" :
-			               (d->type == DEST_TYPE_WEBRTC) ? "WebRTC" :
-			               (d->type == DEST_TYPE_TCPSERVERSINK) ? "TCP" : "Custom";
+			dObj["type"] = QString::fromLatin1(dest_type_label(d->type));
 			dObj["enabled"] = d->enabled;
 			dObj["autostart"] = d->autostart;
 			dObj["is_active"] = d->is_active;
+			dObj["state"] = QString::fromLatin1(get_dest_state_name(d.get()));
+			dObj["reconnect_delay_ms"] = (qint64)get_dest_reconnect_delay_ms(d.get());
+			dObj["clients"] = clients;
+			dObj["audio_mode"] = d->audio_mode;
+			dObj["enable_audio"] = d->enable_audio;
+			dObj["custom_decode_video"] = d->custom_decode_video;
 			dObj["rtsp_port"] = QString::fromStdString(d->rtsp_port);
 			dObj["rtsp_mount"] = QString::fromStdString(d->rtsp_mount);
 			dObj["rtsp_protocols"] = QString::fromStdString(d->rtsp_protocols);
@@ -258,9 +511,13 @@ static void export_dock_status_json()
 			dObj["tcp_host"] = QString::fromStdString(d->tcp_host);
 			dObj["tcp_port"] = QString::fromStdString(d->tcp_port);
 			dObj["tcp_format"] = QString::fromStdString(d->tcp_format);
-			dObj["tcp_clients"] = (d->type == DEST_TYPE_TCPSERVERSINK && d->is_active && d->tcp_branch)
-				? gst_render_hub_get_branch_client_count(d->tcp_branch)
-				: 0;
+			dObj["tcp_clients"] = (d->type == DEST_TYPE_TCPSERVERSINK) ? clients : 0;
+			dObj["rtmp_url"] = QString::fromStdString(d->rtmp_url);
+			dObj["srt_uri"] = QString::fromStdString(d->srt_uri);
+			dObj["srt_latency_ms"] = d->srt_latency_ms;
+			dObj["udp_host"] = QString::fromStdString(d->udp_host);
+			dObj["udp_port"] = d->udp_port;
+			dObj["mkv_path"] = QString::fromStdString(d->mkv_path);
 			destsArray.append(dObj);
 		}
 		hubObj["destinations"] = destsArray;
@@ -319,6 +576,15 @@ static void save_dock_config(obs_data_t *save_data)
 			obs_data_set_string(dObj, "tcp_host", d->tcp_host.c_str());
 			obs_data_set_string(dObj, "tcp_port", d->tcp_port.c_str());
 			obs_data_set_string(dObj, "tcp_format", d->tcp_format.c_str());
+			obs_data_set_int(dObj, "audio_mode", d->audio_mode);
+			obs_data_set_bool(dObj, "enable_audio", d->enable_audio);
+			obs_data_set_bool(dObj, "custom_decode_video", d->custom_decode_video);
+			obs_data_set_string(dObj, "rtmp_url", d->rtmp_url.c_str());
+			obs_data_set_string(dObj, "srt_uri", d->srt_uri.c_str());
+			obs_data_set_int(dObj, "srt_latency_ms", d->srt_latency_ms);
+			obs_data_set_string(dObj, "udp_host", d->udp_host.c_str());
+			obs_data_set_int(dObj, "udp_port", d->udp_port);
+			obs_data_set_string(dObj, "mkv_path", d->mkv_path.c_str());
 			obs_data_array_push_back(destsArray, dObj);
 			obs_data_release(dObj);
 		}
@@ -393,13 +659,20 @@ static void load_dock_config(obs_data_t *save_data)
 				if (dest->name.empty())
 					dest->name = "Destination";
 				const int type = (int)obs_data_get_int(dObj, "type");
-				dest->type = (type >= DEST_TYPE_RTSP && type <= DEST_TYPE_TCPSERVERSINK)
+				dest->type = (type >= DEST_TYPE_RTSP && type <= DEST_TYPE_RECORD_MKV)
 					? (DestinationType)type
 					: DEST_TYPE_RTSP;
 				dest->enabled = obs_data_has_user_value(dObj, "enabled")
 					? obs_data_get_bool(dObj, "enabled")
 					: true;
 				dest->autostart = obs_data_get_bool(dObj, "autostart");
+				dest->audio_mode = obs_data_has_user_value(dObj, "audio_mode")
+					? (int)obs_data_get_int(dObj, "audio_mode")
+					: HUB_SUB_AUDIO_AAC;
+				dest->enable_audio = obs_data_has_user_value(dObj, "enable_audio")
+					? obs_data_get_bool(dObj, "enable_audio")
+					: true;
+				dest->custom_decode_video = obs_data_get_bool(dObj, "custom_decode_video");
 				dest->rtsp_port = read_data_string(dObj, "rtsp_port", "8554");
 				dest->rtsp_mount = read_data_string(dObj, "rtsp_mount", "/live");
 				dest->rtsp_pipeline = read_data_string(dObj, "rtsp_pipeline", DEFAULT_RTSP_PIPELINE);
@@ -411,6 +684,19 @@ static void load_dock_config(obs_data_t *save_data)
 				dest->tcp_host = read_data_string(dObj, "tcp_host", "0.0.0.0");
 				dest->tcp_port = read_data_string(dObj, "tcp_port", "5000");
 				dest->tcp_format = read_data_string(dObj, "tcp_format", "gdp");
+				dest->rtmp_url = read_data_string(dObj, "rtmp_url");
+				dest->srt_uri = read_data_string(dObj, "srt_uri",
+					dest->type == DEST_TYPE_SRT_CALLER
+						? "srt://127.0.0.1:9000?mode=caller"
+						: "srt://0.0.0.0:9000?mode=listener");
+				dest->srt_latency_ms = obs_data_has_user_value(dObj, "srt_latency_ms")
+					? (int)obs_data_get_int(dObj, "srt_latency_ms")
+					: 120;
+				dest->udp_host = read_data_string(dObj, "udp_host", "239.255.0.1");
+				dest->udp_port = obs_data_has_user_value(dObj, "udp_port")
+					? (int)obs_data_get_int(dObj, "udp_port")
+					: 5004;
+				dest->mkv_path = read_data_string(dObj, "mkv_path");
 
 				hub->destinations.push_back(dest);
 				obs_data_release(dObj);
@@ -525,6 +811,31 @@ static void stop_destination(GstMasterHub *hub, GstDestination *dest)
 			dest->tcp_host.c_str(), dest->tcp_port.c_str());
 		gst_render_hub_stop_branch(dest->tcp_branch);
 		dest->tcp_branch = nullptr;
+	} else if (dest->type == DEST_TYPE_RTMP && dest->rtmp_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Stopping RTMP push branch ('%s')",
+			dest->name.c_str());
+		gst_render_hub_stop_branch(dest->rtmp_branch);
+		dest->rtmp_branch = nullptr;
+	} else if (dest->type == DEST_TYPE_SRT_LISTENER && dest->srt_listener_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Stopping SRT listener branch ('%s')",
+			dest->name.c_str());
+		gst_render_hub_stop_branch(dest->srt_listener_branch);
+		dest->srt_listener_branch = nullptr;
+	} else if (dest->type == DEST_TYPE_SRT_CALLER && dest->srt_caller_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Stopping SRT caller branch ('%s')",
+			dest->name.c_str());
+		gst_render_hub_stop_branch(dest->srt_caller_branch);
+		dest->srt_caller_branch = nullptr;
+	} else if (dest->type == DEST_TYPE_UDP_TS && dest->udp_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Stopping UDP/Multicast TS branch ('%s')",
+			dest->name.c_str());
+		gst_render_hub_stop_branch(dest->udp_branch);
+		dest->udp_branch = nullptr;
+	} else if (dest->type == DEST_TYPE_RECORD_MKV && dest->mkv_branch) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Stopping Local Record MKV branch ('%s')",
+			dest->name.c_str());
+		gst_render_hub_stop_branch(dest->mkv_branch);
+		dest->mkv_branch = nullptr;
 	}
 
 	dest->is_active = false;
@@ -627,14 +938,15 @@ static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 		blog(LOG_INFO, "[obs-gstreamer-dock] Starting RTSP destination on port %s%s linked to master pipeline '%s' (codec=%s)...",
 			dest->rtsp_port.c_str(), dest->rtsp_mount.c_str(), hub->name.c_str(), effective_codec.c_str());
 
-		dest->rtsp_branch = gst_rtsp_branch_start(
+		dest->rtsp_branch = gst_rtsp_branch_start_ex(
 			master_pipe,
 			dest->name.c_str(),
 			dest->rtsp_port.c_str(),
 			dest->rtsp_mount.c_str(),
 			effective_enc.c_str(),
 			dest->rtsp_pipeline.c_str(),
-			dest->rtsp_protocols.c_str()
+			dest->rtsp_protocols.c_str(),
+			(hub_sub_audio_mode_t)dest->audio_mode
 		);
 
 		if (!dest->rtsp_branch) {
@@ -671,14 +983,15 @@ static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 		export_dock_status_json();
 		return true;
 	} else if (dest->type == DEST_TYPE_CUSTOM) {
-		blog(LOG_INFO, "[obs-gstreamer-dock] Starting Custom pipeline destination '%s' linked to master pipeline '%s'...",
-			dest->name.c_str(), hub->name.c_str());
+		blog(LOG_INFO, "[obs-gstreamer-dock] Starting Custom pipeline destination '%s' linked to master pipeline '%s' (decode=%d)...",
+			dest->name.c_str(), hub->name.c_str(), dest->custom_decode_video ? 1 : 0);
 
-		dest->custom_branch = gst_custom_branch_start(
+		dest->custom_branch = gst_custom_branch_start_ex(
 			master_pipe,
 			dest->name.c_str(),
 			hub->gpu_encoder_type.c_str(),
-			dest->custom_pipeline.empty() ? "autovideosink sync=false" : dest->custom_pipeline.c_str()
+			dest->custom_pipeline.empty() ? "autovideosink sync=false" : dest->custom_pipeline.c_str(),
+			dest->custom_decode_video
 		);
 
 		if (!dest->custom_branch) {
@@ -712,6 +1025,105 @@ static bool start_destination(GstMasterHub *hub, GstDestination *dest)
 		dest->is_active = true;
 		blog(LOG_INFO, "[obs-gstreamer-dock] TCP server branch '%s' active on %s:%s",
 			dest->name.c_str(), dest->tcp_host.c_str(), dest->tcp_port.c_str());
+		export_dock_status_json();
+		return true;
+	} else if (dest->type == DEST_TYPE_RTMP) {
+		if (gst_master_pipeline_is_h265(master_pipe)) {
+			blog(LOG_ERROR, "[obs-gstreamer-dock] RTMP Push '%s' rejected: RTMP only supports H.264 (master codec is H.265)",
+				dest->name.c_str());
+			cleanup_unused_master_pipeline(hub);
+			return false;
+		}
+		blog(LOG_INFO, "[obs-gstreamer-dock] Starting RTMP Push destination '%s' -> %s (audio=%d)...",
+			dest->name.c_str(), dest->rtmp_url.c_str(), dest->enable_audio ? 1 : 0);
+
+		dest->rtmp_branch = gst_rtmp_branch_start(
+			master_pipe,
+			dest->name.c_str(),
+			dest->rtmp_url.c_str(),
+			dest->enable_audio
+		);
+		if (!dest->rtmp_branch) {
+			blog(LOG_ERROR, "[obs-gstreamer-dock] Failed to start RTMP Push branch");
+			cleanup_unused_master_pipeline(hub);
+			return false;
+		}
+		dest->is_active = true;
+		export_dock_status_json();
+		return true;
+	} else if (dest->type == DEST_TYPE_SRT_LISTENER) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Starting SRT Listener destination '%s' (%s, latency=%d ms, audio=%d)...",
+			dest->name.c_str(), dest->srt_uri.c_str(), dest->srt_latency_ms, dest->enable_audio ? 1 : 0);
+
+		dest->srt_listener_branch = gst_srt_listener_branch_start(
+			master_pipe,
+			dest->name.c_str(),
+			dest->srt_uri.c_str(),
+			dest->srt_latency_ms,
+			dest->enable_audio
+		);
+		if (!dest->srt_listener_branch) {
+			blog(LOG_ERROR, "[obs-gstreamer-dock] Failed to start SRT Listener branch");
+			cleanup_unused_master_pipeline(hub);
+			return false;
+		}
+		dest->is_active = true;
+		export_dock_status_json();
+		return true;
+	} else if (dest->type == DEST_TYPE_SRT_CALLER) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Starting SRT Caller destination '%s' (%s, latency=%d ms, audio=%d)...",
+			dest->name.c_str(), dest->srt_uri.c_str(), dest->srt_latency_ms, dest->enable_audio ? 1 : 0);
+
+		dest->srt_caller_branch = gst_srt_caller_branch_start(
+			master_pipe,
+			dest->name.c_str(),
+			dest->srt_uri.c_str(),
+			dest->srt_latency_ms,
+			dest->enable_audio
+		);
+		if (!dest->srt_caller_branch) {
+			blog(LOG_ERROR, "[obs-gstreamer-dock] Failed to start SRT Caller branch");
+			cleanup_unused_master_pipeline(hub);
+			return false;
+		}
+		dest->is_active = true;
+		export_dock_status_json();
+		return true;
+	} else if (dest->type == DEST_TYPE_UDP_TS) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Starting UDP/Multicast TS destination '%s' (%s:%d, audio=%d)...",
+			dest->name.c_str(), dest->udp_host.c_str(), dest->udp_port, dest->enable_audio ? 1 : 0);
+
+		dest->udp_branch = gst_udp_ts_branch_start(
+			master_pipe,
+			dest->name.c_str(),
+			dest->udp_host.c_str(),
+			dest->udp_port,
+			dest->enable_audio
+		);
+		if (!dest->udp_branch) {
+			blog(LOG_ERROR, "[obs-gstreamer-dock] Failed to start UDP/Multicast TS branch");
+			cleanup_unused_master_pipeline(hub);
+			return false;
+		}
+		dest->is_active = true;
+		export_dock_status_json();
+		return true;
+	} else if (dest->type == DEST_TYPE_RECORD_MKV) {
+		blog(LOG_INFO, "[obs-gstreamer-dock] Starting Local Record MKV destination '%s' -> %s (audio_mode=%d)...",
+			dest->name.c_str(), dest->mkv_path.c_str(), dest->audio_mode);
+
+		dest->mkv_branch = gst_record_mkv_branch_start(
+			master_pipe,
+			dest->name.c_str(),
+			dest->mkv_path.c_str(),
+			(hub_sub_audio_mode_t)dest->audio_mode
+		);
+		if (!dest->mkv_branch) {
+			blog(LOG_ERROR, "[obs-gstreamer-dock] Failed to start Local Record MKV branch");
+			cleanup_unused_master_pipeline(hub);
+			return false;
+		}
+		dest->is_active = true;
 		export_dock_status_json();
 		return true;
 	}
@@ -844,6 +1256,11 @@ public:
 		m_typeCombo->addItem("WebRTC (WHEP)", DEST_TYPE_WEBRTC);
 		m_typeCombo->addItem("Custom Pipeline Sink", DEST_TYPE_CUSTOM);
 		m_typeCombo->addItem("TCP Server (tcpserversink)", DEST_TYPE_TCPSERVERSINK);
+		m_typeCombo->addItem("RTMP Push (H.264 Only)", DEST_TYPE_RTMP);
+		m_typeCombo->addItem("SRT Listener (MPEG-TS)", DEST_TYPE_SRT_LISTENER);
+		m_typeCombo->addItem("SRT Caller (MPEG-TS)", DEST_TYPE_SRT_CALLER);
+		m_typeCombo->addItem("UDP / Multicast TS", DEST_TYPE_UDP_TS);
+		m_typeCombo->addItem("Local Record (MKV)", DEST_TYPE_RECORD_MKV);
 		int typeIdx = m_typeCombo->findData((int)dest->type);
 		if (typeIdx >= 0) m_typeCombo->setCurrentIndex(typeIdx);
 		form->addRow("Type:", m_typeCombo);
@@ -870,9 +1287,16 @@ public:
 		int protoIdx = m_rtspProtoCombo->findData(QString::fromStdString(dest->rtsp_protocols));
 		if (protoIdx >= 0) m_rtspProtoCombo->setCurrentIndex(protoIdx);
 		m_rtspPipeEdit = new QLineEdit(QString::fromStdString(dest->rtsp_pipeline), this);
+		m_rtspAudioCombo = new QComboBox(this);
+		m_rtspAudioCombo->addItem("AAC (Default)", HUB_SUB_AUDIO_AAC);
+		m_rtspAudioCombo->addItem("Opus", HUB_SUB_AUDIO_OPUS);
+		m_rtspAudioCombo->addItem("Video Only (No Audio)", HUB_SUB_AUDIO_NONE);
+		int rtspAudioIdx = m_rtspAudioCombo->findData(dest->audio_mode);
+		if (rtspAudioIdx >= 0) m_rtspAudioCombo->setCurrentIndex(rtspAudioIdx);
 		rtspForm->addRow("RTSP Port:", m_rtspPortEdit);
 		rtspForm->addRow("Mount Path:", m_rtspMountEdit);
 		rtspForm->addRow("Transport Protocol:", m_rtspProtoCombo);
+		rtspForm->addRow("Audio Track:", m_rtspAudioCombo);
 		rtspForm->addRow("Payloader Pipeline:", m_rtspPipeEdit);
 
 		QHBoxLayout *urlLayout = new QHBoxLayout();
@@ -929,13 +1353,17 @@ public:
 		m_typeStack->addWidget(m_webrtcGroup);
 
 		/* Custom Pipeline Section - fills full width and height with no empty top/bottom space */
-		m_customGroup = new QGroupBox("Custom GStreamer Sink Settings", this);
+		m_customGroup = new QGroupBox("Custom GStreamer Sink Settings (Video-Only)", this);
 		QVBoxLayout *customLayout = new QVBoxLayout(m_customGroup);
 		customLayout->setSpacing(6);
 		customLayout->setContentsMargins(10, 8, 10, 8);
-		QLabel *customPipeLabel = new QLabel("GStreamer Pipeline:", m_customGroup);
+		m_customDecodeCheck = new QCheckBox("Decode video before custom pipeline (insert decodebin)", m_customGroup);
+		m_customDecodeCheck->setChecked(dest->custom_decode_video);
+		QLabel *customPipeLabel = new QLabel("GStreamer Pipeline (video-only contract; leave decode unchecked for compressed pass-through):", m_customGroup);
+		customPipeLabel->setWordWrap(true);
 		m_customPipeEdit = new QPlainTextEdit(QString::fromStdString(dest->custom_pipeline), this);
 		m_customPipeEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+		customLayout->addWidget(m_customDecodeCheck);
 		customLayout->addWidget(customPipeLabel);
 		customLayout->addWidget(m_customPipeEdit, 1);
 		m_typeStack->addWidget(m_customGroup);
@@ -1006,6 +1434,100 @@ public:
 
 		m_typeStack->addWidget(m_tcpGroup);
 
+		/* RTMP Push Section (H.264 only) */
+		m_rtmpGroup = new QGroupBox("RTMP Push Settings (H.264 Only)", this);
+		QFormLayout *rtmpForm = new QFormLayout(m_rtmpGroup);
+		rtmpForm->setSpacing(8);
+		rtmpForm->setContentsMargins(10, 8, 10, 8);
+		rtmpForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+		m_rtmpUrlEdit = new QLineEdit(QString::fromStdString(dest->rtmp_url), this);
+		m_rtmpUrlEdit->setPlaceholderText("rtmp://live.example.com/app/stream_key");
+		m_rtmpAudioCheck = new QCheckBox("Include AAC Audio Track", this);
+		m_rtmpAudioCheck->setChecked(dest->enable_audio);
+		QLabel *rtmpNote = new QLabel("Note: RTMP Push requires Master Hub Video Codec = H.264. H.265 hubs are rejected cleanly.", this);
+		rtmpNote->setWordWrap(true);
+		rtmpNote->setStyleSheet("color: #f59e0b; font-size: 11px;");
+		rtmpForm->addRow("RTMP URL:", m_rtmpUrlEdit);
+		rtmpForm->addRow("Audio:", m_rtmpAudioCheck);
+		rtmpForm->addRow(rtmpNote);
+		m_typeStack->addWidget(m_rtmpGroup);
+
+		/* SRT Listener Section */
+		m_srtListenerGroup = new QGroupBox("SRT Listener Settings (MPEG-TS)", this);
+		QFormLayout *srtLForm = new QFormLayout(m_srtListenerGroup);
+		srtLForm->setSpacing(8);
+		srtLForm->setContentsMargins(10, 8, 10, 8);
+		srtLForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+		m_srtListenerUriEdit = new QLineEdit(
+			dest->type == DEST_TYPE_SRT_LISTENER ? QString::fromStdString(dest->srt_uri) : QString("srt://0.0.0.0:9000?mode=listener"),
+			this);
+		m_srtListenerLatencySpin = new QSpinBox(this);
+		m_srtListenerLatencySpin->setRange(20, 8000);
+		m_srtListenerLatencySpin->setValue(dest->srt_latency_ms > 0 ? dest->srt_latency_ms : 120);
+		m_srtListenerLatencySpin->setSuffix(" ms");
+		m_srtListenerAudioCheck = new QCheckBox("Include AAC Audio Track", this);
+		m_srtListenerAudioCheck->setChecked(dest->enable_audio);
+		srtLForm->addRow("SRT URI:", m_srtListenerUriEdit);
+		srtLForm->addRow("Latency:", m_srtListenerLatencySpin);
+		srtLForm->addRow("Audio:", m_srtListenerAudioCheck);
+		m_typeStack->addWidget(m_srtListenerGroup);
+
+		/* SRT Caller Section */
+		m_srtCallerGroup = new QGroupBox("SRT Caller Settings (MPEG-TS)", this);
+		QFormLayout *srtCForm = new QFormLayout(m_srtCallerGroup);
+		srtCForm->setSpacing(8);
+		srtCForm->setContentsMargins(10, 8, 10, 8);
+		srtCForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+		m_srtCallerUriEdit = new QLineEdit(
+			dest->type == DEST_TYPE_SRT_CALLER ? QString::fromStdString(dest->srt_uri) : QString("srt://127.0.0.1:9000?mode=caller"),
+			this);
+		m_srtCallerLatencySpin = new QSpinBox(this);
+		m_srtCallerLatencySpin->setRange(20, 8000);
+		m_srtCallerLatencySpin->setValue(dest->srt_latency_ms > 0 ? dest->srt_latency_ms : 120);
+		m_srtCallerLatencySpin->setSuffix(" ms");
+		m_srtCallerAudioCheck = new QCheckBox("Include AAC Audio Track", this);
+		m_srtCallerAudioCheck->setChecked(dest->enable_audio);
+		srtCForm->addRow("SRT URI:", m_srtCallerUriEdit);
+		srtCForm->addRow("Latency:", m_srtCallerLatencySpin);
+		srtCForm->addRow("Audio:", m_srtCallerAudioCheck);
+		m_typeStack->addWidget(m_srtCallerGroup);
+
+		/* UDP / Multicast TS Section */
+		m_udpGroup = new QGroupBox("UDP / Multicast MPEG-TS Settings", this);
+		QFormLayout *udpForm = new QFormLayout(m_udpGroup);
+		udpForm->setSpacing(8);
+		udpForm->setContentsMargins(10, 8, 10, 8);
+		udpForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+		m_udpHostEdit = new QLineEdit(QString::fromStdString(dest->udp_host), this);
+		m_udpHostEdit->setPlaceholderText("239.255.0.1 or unicast host");
+		m_udpPortSpin = new QSpinBox(this);
+		m_udpPortSpin->setRange(1, 65535);
+		m_udpPortSpin->setValue(dest->udp_port > 0 ? dest->udp_port : 5004);
+		m_udpAudioCheck = new QCheckBox("Include AAC Audio Track", this);
+		m_udpAudioCheck->setChecked(dest->enable_audio);
+		udpForm->addRow("Target Host:", m_udpHostEdit);
+		udpForm->addRow("UDP Port:", m_udpPortSpin);
+		udpForm->addRow("Audio:", m_udpAudioCheck);
+		m_typeStack->addWidget(m_udpGroup);
+
+		/* Local Record (MKV) Section */
+		m_mkvGroup = new QGroupBox("Local Record (Matroska .mkv) Settings", this);
+		QFormLayout *mkvForm = new QFormLayout(m_mkvGroup);
+		mkvForm->setSpacing(8);
+		mkvForm->setContentsMargins(10, 8, 10, 8);
+		mkvForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+		m_mkvPathEdit = new QLineEdit(QString::fromStdString(dest->mkv_path), this);
+		m_mkvPathEdit->setPlaceholderText("/path/to/recording.mkv");
+		m_mkvAudioCombo = new QComboBox(this);
+		m_mkvAudioCombo->addItem("AAC (Default)", HUB_SUB_AUDIO_AAC);
+		m_mkvAudioCombo->addItem("Opus", HUB_SUB_AUDIO_OPUS);
+		m_mkvAudioCombo->addItem("Video Only (No Audio)", HUB_SUB_AUDIO_NONE);
+		int mkvAudioIdx = m_mkvAudioCombo->findData(dest->audio_mode);
+		if (mkvAudioIdx >= 0) m_mkvAudioCombo->setCurrentIndex(mkvAudioIdx);
+		mkvForm->addRow("Output File Path:", m_mkvPathEdit);
+		mkvForm->addRow("Audio Track:", m_mkvAudioCombo);
+		m_typeStack->addWidget(m_mkvGroup);
+
 		layout->addLayout(form);
 		layout->addWidget(m_typeStack, 1);
 
@@ -1036,6 +1558,16 @@ private:
 			m_typeStack->setCurrentWidget(m_customGroup);
 		else if (t == DEST_TYPE_TCPSERVERSINK)
 			m_typeStack->setCurrentWidget(m_tcpGroup);
+		else if (t == DEST_TYPE_RTMP)
+			m_typeStack->setCurrentWidget(m_rtmpGroup);
+		else if (t == DEST_TYPE_SRT_LISTENER)
+			m_typeStack->setCurrentWidget(m_srtListenerGroup);
+		else if (t == DEST_TYPE_SRT_CALLER)
+			m_typeStack->setCurrentWidget(m_srtCallerGroup);
+		else if (t == DEST_TYPE_UDP_TS)
+			m_typeStack->setCurrentWidget(m_udpGroup);
+		else if (t == DEST_TYPE_RECORD_MKV)
+			m_typeStack->setCurrentWidget(m_mkvGroup);
 	}
 
 	void saveAndClose()
@@ -1054,12 +1586,37 @@ private:
 		m_dest->webrtc_turn = m_webrtcTurnEdit->text().toStdString();
 
 		m_dest->custom_pipeline = m_customPipeEdit->toPlainText().toStdString();
+		m_dest->custom_decode_video = m_customDecodeCheck->isChecked();
 
 		m_dest->tcp_host = m_tcpHostEdit->text().trimmed().toStdString();
 		if (m_dest->tcp_host.empty()) m_dest->tcp_host = "0.0.0.0";
 		m_dest->tcp_port = m_tcpPortEdit->text().trimmed().toStdString();
 		if (m_dest->tcp_port.empty()) m_dest->tcp_port = "5000";
 		m_dest->tcp_format = m_tcpFormatCombo->currentData().toString().toStdString();
+
+		m_dest->rtmp_url = m_rtmpUrlEdit->text().trimmed().toStdString();
+		m_dest->udp_host = m_udpHostEdit->text().trimmed().toStdString();
+		if (m_dest->udp_host.empty()) m_dest->udp_host = "239.255.0.1";
+		m_dest->udp_port = m_udpPortSpin->value();
+		m_dest->mkv_path = m_mkvPathEdit->text().trimmed().toStdString();
+
+		if (m_dest->type == DEST_TYPE_RTSP) {
+			m_dest->audio_mode = m_rtspAudioCombo->currentData().toInt();
+		} else if (m_dest->type == DEST_TYPE_RECORD_MKV) {
+			m_dest->audio_mode = m_mkvAudioCombo->currentData().toInt();
+		} else if (m_dest->type == DEST_TYPE_RTMP) {
+			m_dest->enable_audio = m_rtmpAudioCheck->isChecked();
+		} else if (m_dest->type == DEST_TYPE_SRT_LISTENER) {
+			m_dest->srt_uri = m_srtListenerUriEdit->text().trimmed().toStdString();
+			m_dest->srt_latency_ms = m_srtListenerLatencySpin->value();
+			m_dest->enable_audio = m_srtListenerAudioCheck->isChecked();
+		} else if (m_dest->type == DEST_TYPE_SRT_CALLER) {
+			m_dest->srt_uri = m_srtCallerUriEdit->text().trimmed().toStdString();
+			m_dest->srt_latency_ms = m_srtCallerLatencySpin->value();
+			m_dest->enable_audio = m_srtCallerAudioCheck->isChecked();
+		} else if (m_dest->type == DEST_TYPE_UDP_TS) {
+			m_dest->enable_audio = m_udpAudioCheck->isChecked();
+		}
 
 		accept();
 	}
@@ -1074,6 +1631,7 @@ private:
 	QLineEdit *m_rtspPortEdit;
 	QLineEdit *m_rtspMountEdit;
 	QComboBox *m_rtspProtoCombo;
+	QComboBox *m_rtspAudioCombo;
 	QLineEdit *m_rtspPipeEdit;
 	QLineEdit *m_rtspUrlDisplay;
 
@@ -1083,6 +1641,7 @@ private:
 	QLineEdit *m_webrtcTurnEdit;
 
 	QGroupBox *m_customGroup;
+	QCheckBox *m_customDecodeCheck;
 	QPlainTextEdit *m_customPipeEdit;
 
 	QGroupBox *m_tcpGroup;
@@ -1090,6 +1649,29 @@ private:
 	QLineEdit *m_tcpPortEdit;
 	QComboBox *m_tcpFormatCombo;
 	QLineEdit *m_tcpUrlDisplay;
+
+	QGroupBox *m_rtmpGroup;
+	QLineEdit *m_rtmpUrlEdit;
+	QCheckBox *m_rtmpAudioCheck;
+
+	QGroupBox *m_srtListenerGroup;
+	QLineEdit *m_srtListenerUriEdit;
+	QSpinBox *m_srtListenerLatencySpin;
+	QCheckBox *m_srtListenerAudioCheck;
+
+	QGroupBox *m_srtCallerGroup;
+	QLineEdit *m_srtCallerUriEdit;
+	QSpinBox *m_srtCallerLatencySpin;
+	QCheckBox *m_srtCallerAudioCheck;
+
+	QGroupBox *m_udpGroup;
+	QLineEdit *m_udpHostEdit;
+	QSpinBox *m_udpPortSpin;
+	QCheckBox *m_udpAudioCheck;
+
+	QGroupBox *m_mkvGroup;
+	QLineEdit *m_mkvPathEdit;
+	QComboBox *m_mkvAudioCombo;
 };
 
 /* --------------------------------------------------------------------------
@@ -1423,14 +2005,11 @@ private:
 		for (auto &dest : m_hub->destinations) {
 			if (!dest->is_active) continue;
 			bool stillActive = false;
-			if (dest->type == DEST_TYPE_RTSP) {
-				stillActive = dest->rtsp_branch && gst_render_hub_is_branch_active(dest->rtsp_branch);
-			} else if (dest->type == DEST_TYPE_CUSTOM) {
-				stillActive = dest->custom_branch && gst_render_hub_is_branch_active(dest->custom_branch);
-			} else if (dest->type == DEST_TYPE_TCPSERVERSINK) {
-				stillActive = dest->tcp_branch && gst_render_hub_is_branch_active(dest->tcp_branch);
-			} else if (dest->type == DEST_TYPE_WEBRTC) {
+			if (dest->type == DEST_TYPE_WEBRTC) {
 				stillActive = dest->webrtc_branch && gst_webrtc_branch_is_active(dest->webrtc_branch);
+			} else {
+				gst_hub_branch_t *br = get_dest_hub_branch(dest.get());
+				stillActive = br && gst_render_hub_is_branch_active(br);
 			}
 			if (!stillActive) {
 				blog(LOG_WARNING, "[obs-gstreamer-dock] Destination '%s' is no longer active; synchronizing UI state",
@@ -1449,16 +2028,17 @@ private:
 		for (auto &row : m_tcpDescLabels) {
 			if (row.idx >= m_hub->destinations.size()) continue;
 			const auto &dest = m_hub->destinations[row.idx];
-			if (dest->type != DEST_TYPE_TCPSERVERSINK || !dest->is_active || !dest->tcp_branch) continue;
-			int clients = gst_render_hub_get_branch_client_count(dest->tcp_branch);
-			if (clients != row.lastClients) {
+			if (!dest->is_active) continue;
+			int clients = 0;
+			QString statusStr = dest_status_string(dest.get(), &clients);
+			if (statusStr != row.lastStatus || clients != row.lastClients) {
 				row.lastClients = clients;
-				QString statusStr = QString("Running (%1 client%2)").arg(clients).arg(clients == 1 ? "" : "s");
+				row.lastStatus = statusStr;
 				row.label->setText(QString("Target: %1  |  Status: %2%3").arg(row.targetStr, statusStr, row.autoStr));
 				changed = true;
 			}
 		}
-		if (changed) {
+		if (changed || is_hub_pipeline_active(m_hub.get())) {
 			export_dock_status_json();
 		}
 	}
@@ -1472,39 +2052,10 @@ private:
 		for (size_t i = 0; i < m_hub->destinations.size(); i++) {
 			const auto &dest = m_hub->destinations[i];
 
-			QString typeBadge = (dest->type == DEST_TYPE_RTSP) ? "RTSP" :
-			                    (dest->type == DEST_TYPE_WEBRTC) ? "WebRTC" :
-			                    (dest->type == DEST_TYPE_TCPSERVERSINK) ? "TCP" : "Custom";
-
-			QString targetStr;
-			int tcpClients = 0;
-			if (dest->type == DEST_TYPE_RTSP) {
-				QString p = QString::fromStdString(dest->rtsp_port).trimmed();
-				if (p.isEmpty()) p = "8554";
-				QString m = QString::fromStdString(dest->rtsp_mount).trimmed();
-				if (m.isEmpty()) m = "/live";
-				if (!m.startsWith('/')) m.prepend('/');
-				targetStr = QString("rtsp://127.0.0.1:%1%2").arg(p, m);
-			} else if (dest->type == DEST_TYPE_WEBRTC) {
-				targetStr = QString("WHEP Port %1").arg(QString::fromStdString(dest->webrtc_port));
-			} else if (dest->type == DEST_TYPE_TCPSERVERSINK) {
-				QString h = QString::fromStdString(dest->tcp_host).trimmed();
-				if (h.isEmpty() || h == "0.0.0.0") h = "127.0.0.1";
-				QString p = QString::fromStdString(dest->tcp_port).trimmed();
-				if (p.isEmpty()) p = "5000";
-				targetStr = QString("tcp://%1:%2").arg(h, p);
-				if (dest->is_active && dest->tcp_branch) {
-					tcpClients = gst_render_hub_get_branch_client_count(dest->tcp_branch);
-				}
-			} else {
-				targetStr = "Custom Pipeline";
-			}
-
-			QString statusStr = dest->is_active
-				? ((dest->type == DEST_TYPE_TCPSERVERSINK)
-					? QString("Running (%1 client%2)").arg(tcpClients).arg(tcpClients == 1 ? "" : "s")
-					: QString("Running"))
-				: QString("Stopped");
+			QString typeBadge = QString::fromLatin1(dest_type_label(dest->type));
+			QString targetStr = dest_target_string(dest.get());
+			int clients = 0;
+			QString statusStr = dest_status_string(dest.get(), &clients);
 			QString autoStr = dest->autostart ? " • Autostart" : "";
 
 			QWidget *rowWidget = new QWidget();
@@ -1536,8 +2087,8 @@ private:
 			QLabel *descLabel = new QLabel(QString("Target: %1  |  Status: %2%3").arg(targetStr, statusStr, autoStr), rowWidget);
 			descLabel->setStyleSheet("color: #94a3b8; font-size: 11px;");
 			infoLayout->addWidget(descLabel);
-			if (dest->type == DEST_TYPE_TCPSERVERSINK && dest->is_active) {
-				m_tcpDescLabels.push_back({ i, descLabel, tcpClients, targetStr, autoStr });
+			if (dest->is_active) {
+				m_tcpDescLabels.push_back({ i, descLabel, clients, statusStr, targetStr, autoStr });
 			}
 
 			rowLayout->addLayout(infoLayout, 1);
@@ -1775,6 +2326,7 @@ private:
 		size_t idx;
 		QLabel *label;
 		int lastClients;
+		QString lastStatus;
 		QString targetStr;
 		QString autoStr;
 	};

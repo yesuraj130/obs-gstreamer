@@ -7,8 +7,10 @@
 #include <obs-module.h>
 #include <util/platform.h>
 #include <gst/gst.h>
+#include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
 #include <gst/video/video.h>
+#include <media-io/audio-io.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1169,9 +1171,7 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"d3d11convert ! video/x-raw(memory:D3D11Memory), format=NV12, colorimetry=%s ! "
 				"%s ! %s ! "
 				"%s, stream-format=byte-stream, alignment=au ! "
-				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
-				"fakesink name=hub_keepalive_sink sync=false async=false",
+				"appsink name=hub_appsink sync=false emit-signals=false leaky-type=downstream max-buffers=4",
 				hub->width, hub->height,
 				gst_video_format_to_string(hub->appsrc_format),
 				hub->fps_num, hub->fps_den, hub->colorimetry_str,
@@ -1197,9 +1197,7 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"glcolorconvert ! video/x-raw(memory:GLMemory), format=NV12, texture-target=2D, colorimetry=%s ! "
 				"%s ! %s ! "
 				"%s, stream-format=byte-stream, alignment=au ! "
-				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
-				"fakesink name=hub_keepalive_sink sync=false async=false",
+				"appsink name=hub_appsink sync=false emit-signals=false leaky-type=downstream max-buffers=4",
 				hub->width, hub->height, hub->fps_num, hub->fps_den, hub->colorimetry_str,
 				hub->colorimetry_str, enc_str, parse_elem, caps_elem);
 			g_free(enc_str);
@@ -1217,9 +1215,7 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"max-buffers=1 leaky-type=downstream "
 				"caps=\"video/x-raw, width=%u, height=%u, format=NV12, framerate=%u/%u, colorimetry=%s\" ! "
 				"%s ! %s ! %s, stream-format=byte-stream, alignment=au ! "
-				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
-				"fakesink name=hub_keepalive_sink sync=false async=false",
+				"appsink name=hub_appsink sync=false emit-signals=false leaky-type=downstream max-buffers=4",
 				hub->width, hub->height, hub->fps_num, hub->fps_den, hub->colorimetry_str,
 				enc_str, parse_elem, caps_elem);
 		}
@@ -1231,9 +1227,7 @@ static GstElement *create_master_encoder_pipeline(gst_master_pipeline_t *hub, co
 				"caps=\"video/x-raw, width=%u, height=%u, format=%s, framerate=%u/%u, colorimetry=%s\" ! "
 				"videoconvert ! video/x-raw, format=NV12, colorimetry=%s ! "
 				"%s ! %s ! %s, stream-format=byte-stream, alignment=au ! "
-				"tee name=hub_tee allow-not-linked=true "
-				"hub_tee. ! queue name=hub_keepalive_q leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
-				"fakesink name=hub_keepalive_sink sync=false async=false",
+				"appsink name=hub_appsink sync=false emit-signals=false leaky-type=downstream max-buffers=4",
 				hub->width, hub->height, gst_video_format_to_string(hub->appsrc_format),
 				hub->fps_num, hub->fps_den, hub->colorimetry_str, hub->colorimetry_str,
 				enc_str, parse_elem, caps_elem);
@@ -1334,6 +1328,8 @@ static GstClockTime compute_pipeline_pts(gst_master_pipeline_t *hub, uint64_t ra
 
 	bool fire_startup_keyframe = false;
 	g_mutex_lock(&hub->pts_mutex);
+	if (raw_obs_pts > 0)
+		hub->last_obs_video_ts_ns = raw_obs_pts;
 	uint64_t out_pts = 0;
 
 	if (!hub->has_first_pts)
@@ -2318,29 +2314,29 @@ void gst_master_pipeline_push_raw_video(gst_master_pipeline_t *hub, struct video
 			gst_flow_get_name(flow));
 }
 
+static void master_wake_state_worker_locked(gst_master_pipeline_t *hub, hub_track_t track);
+
 static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 {
-	if (!hub) return;
+	if (!hub || delta == 0) return;
 
-	bool notify = false;
-	bool notify_active = false;
-	gst_master_state_cb cb = NULL;
-	gpointer ud = NULL;
-
-	/* Serialize active_destinations and PAUSED<->PLAYING transitions to prevent out-of-order state flips */
 	g_mutex_lock(&hub->state_mutex);
-
 	int prev = g_atomic_int_get(&hub->active_destinations);
 	int updated = prev + delta;
 	if (updated < 0)
 		updated = 0;
 	g_atomic_int_set(&hub->active_destinations, updated);
+	hub_state_ctrl_on_active_changed(&hub->tracks[HUB_TRACK_VIDEO].ctrl, updated);
+	hub->tracks[HUB_TRACK_VIDEO].active_subs = updated;
 
 	if (prev == 0 && updated > 0 && !g_atomic_int_get(&hub->destroying))
 	{
 		g_atomic_int_set(&hub->pipeline_failed, 0);
 		g_atomic_int_set(&hub->flow_error_log_count, 0);
 		hub->texture_drop_count = 0;
+		g_atomic_int_set(&hub->master_waiting_for_idr, 1);
+		hub->idr_wait_start_ns = (uint64_t)g_get_monotonic_time() * 1000ULL;
+
 		g_mutex_lock(&hub->pts_mutex);
 		hub->has_first_pts = false;
 		g_atomic_int_set(&hub->has_first_pts_atomic, 0);
@@ -2348,110 +2344,23 @@ static void update_active_destinations(gst_master_pipeline_t *hub, int delta)
 		hub->first_obs_pts = 0;
 		hub->gst_base_running_time = 0;
 		hub->last_pts = 0;
+		hub->has_last_video_out_pts = false;
+		hub->last_video_out_pts = 0;
+		hub->stream_epoch++;
+		hub->epoch_reset_gen++;
 		g_mutex_unlock(&hub->pts_mutex);
-
-		blog(LOG_INFO, "[obs-gstreamer-master] First destination active! Starting master encoder (hub=%p pipe=%p).",
-			(void *)hub, (void *)hub->pipe);
-		if (hub->pipe)
-		{
-			GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
-			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
-			GstStateChangeReturn get_ret = gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
-			if (set_ret == GST_STATE_CHANGE_FAILURE)
-			{
-				blog(LOG_ERROR, "[obs-gstreamer-master] set_state(PLAYING) FAILED (hub=%p pipe=%p set_ret=%s state=%s/%s get_ret=%s)",
-					(void *)hub, (void *)hub->pipe,
-					gst_element_state_change_return_get_name(set_ret),
-					gst_element_state_get_name(p_cur),
-					gst_element_state_get_name(p_pend),
-					gst_element_state_change_return_get_name(get_ret));
-			}
-			else
-			{
-				blog(LOG_INFO, "[obs-gstreamer-master] set_state(PLAYING) returned %s (hub=%p pipe=%p state=%s/%s get_ret=%s)",
-					gst_element_state_change_return_get_name(set_ret),
-					(void *)hub, (void *)hub->pipe,
-					gst_element_state_get_name(p_cur),
-					gst_element_state_get_name(p_pend),
-					gst_element_state_change_return_get_name(get_ret));
-			}
-		}
-
-		cb = hub->state_cb;
-		ud = hub->state_user_data;
-		notify = (cb != NULL);
-		notify_active = true;
-	}
-	else if (prev > 0 && updated > 0 && !g_atomic_int_get(&hub->destroying))
-	{
-		/* If another destination connected while hub->pipe was temporarily PAUSED
-		 * (e.g. during RTSP prepare alongside active TCP/WebRTC), ensure PLAYING. */
-		if (hub->pipe)
-		{
-			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
-			gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
-			if (p_cur < GST_STATE_PLAYING && p_pend != GST_STATE_PLAYING)
-			{
-				GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
-				blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_INFO,
-					"[obs-gstreamer-master] Restored PLAYING state for additional active destination (hub=%p pipe=%p prev=%d updated=%d ret=%s)",
-					(void *)hub, (void *)hub->pipe, prev, updated,
-					gst_element_state_change_return_get_name(set_ret));
-			}
-		}
-	}
-	else if (prev > 0 && updated > 0 && !g_atomic_int_get(&hub->destroying))
-	{
-		/* If another destination connected while hub->pipe was temporarily PAUSED
-		 * (e.g. during RTSP prepare alongside active TCP/WebRTC), ensure PLAYING. */
-		if (hub->pipe)
-		{
-			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
-			gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
-			if (p_cur < GST_STATE_PLAYING && p_pend != GST_STATE_PLAYING)
-			{
-				GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PLAYING);
-				blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_INFO,
-					"[obs-gstreamer-master] Restored PLAYING state for additional active destination (hub=%p pipe=%p prev=%d updated=%d ret=%s)",
-					(void *)hub, (void *)hub->pipe, prev, updated,
-					gst_element_state_change_return_get_name(set_ret));
-			}
-		}
 	}
 	else if (prev > 0 && updated == 0)
 	{
-		blog(LOG_INFO, "[obs-gstreamer-master] All destinations inactive. Pausing encoder pipeline (0%% CPU/GPU, hub=%p pipe=%p).",
-			(void *)hub, (void *)hub->pipe);
-		if (hub->pipe && !g_atomic_int_get(&hub->destroying))
-		{
-			GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
-			GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
-			GstStateChangeReturn get_ret = gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
-			blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_INFO,
-				"[obs-gstreamer-master] set_state(PAUSED) returned %s (hub=%p pipe=%p state=%s/%s get_ret=%s)",
-				gst_element_state_change_return_get_name(set_ret),
-				(void *)hub, (void *)hub->pipe,
-				gst_element_state_get_name(p_cur),
-				gst_element_state_get_name(p_pend),
-				gst_element_state_change_return_get_name(get_ret));
-		}
-
 		g_mutex_lock(&hub->pts_mutex);
 		hub->has_first_pts = false;
 		g_atomic_int_set(&hub->has_first_pts_atomic, 0);
 		g_atomic_int_set(&hub->need_startup_keyframe, 0);
 		g_mutex_unlock(&hub->pts_mutex);
-
-		cb = hub->state_cb;
-		ud = hub->state_user_data;
-		notify = (cb != NULL);
-		notify_active = false;
 	}
 
+	master_wake_state_worker_locked(hub, HUB_TRACK_VIDEO);
 	g_mutex_unlock(&hub->state_mutex);
-
-	if (notify)
-		cb(notify_active, ud);
 }
 
 struct branch_unlink_sync
@@ -3206,30 +3115,7 @@ void gst_master_pipeline_set_branch_active(gst_master_pipeline_t *hub, gst_maste
 void gst_master_pipeline_ensure_paused(gst_master_pipeline_t *hub)
 {
 	if (!hub || g_atomic_int_get(&hub->destroying)) return;
-
-	g_mutex_lock(&hub->state_mutex);
-	if (hub->pipe && !g_atomic_int_get(&hub->destroying))
-	{
-		GstState p_cur = GST_STATE_VOID_PENDING, p_pend = GST_STATE_VOID_PENDING;
-		GstStateChangeReturn get_ret = gst_element_get_state(hub->pipe, &p_cur, &p_pend, 0);
-		GstState target = (g_atomic_int_get(&hub->active_destinations) > 0)
-			? GST_STATE_PLAYING
-			: GST_STATE_PAUSED;
-		if (p_cur < target &&
-		    (p_pend == GST_STATE_VOID_PENDING || p_pend < target))
-		{
-			GstStateChangeReturn set_ret = gst_element_set_state(hub->pipe, target);
-			blog(set_ret == GST_STATE_CHANGE_FAILURE ? LOG_ERROR : LOG_WARNING,
-				"[obs-gstreamer-master] Recovered master pipeline %p from %s/%s (get_ret=%s) to %s (set_ret=%s)",
-				(void *)hub->pipe,
-				gst_element_state_get_name(p_cur),
-				gst_element_state_get_name(p_pend),
-				gst_element_state_change_return_get_name(get_ret),
-				gst_element_state_get_name(target),
-				gst_element_state_change_return_get_name(set_ret));
-		}
-	}
-	g_mutex_unlock(&hub->state_mutex);
+	master_wake_state_worker(hub, HUB_TRACK_VIDEO);
 }
 
 void gst_master_pipeline_restore_bus_handler(gst_master_pipeline_t *hub)
@@ -3250,16 +3136,1913 @@ void gst_master_pipeline_restore_bus_handler(gst_master_pipeline_t *hub)
 	gst_object_unref(pipe_ref);
 }
 
+/* =========================================================================
+ * v4.4 Pub-Sub Hub Runtime Implementation
+ * ========================================================================= */
+
+static inline uint64_t hub_now_ns(void)
+{
+	return (uint64_t)g_get_monotonic_time() * 1000ULL;
+}
+
+static const char *hub_track_name(hub_track_t t)
+{
+	switch (t) {
+	case HUB_TRACK_VIDEO: return "video";
+	case HUB_TRACK_OPUS:  return "opus";
+	case HUB_TRACK_AAC:   return "aac";
+	default:              return "unknown";
+	}
+}
+
+/* --- Custom branch-local GstHubRecoveryMeta (transform_func returns FALSE) --- */
+
+static gboolean hub_recovery_meta_init(GstMeta *meta, gpointer params, GstBuffer *buffer)
+{
+	UNUSED_PARAMETER(params);
+	UNUSED_PARAMETER(buffer);
+	GstHubRecoveryMeta *rm = (GstHubRecoveryMeta *)meta;
+	rm->branch_gen = 0;
+	rm->recovery_token = 0;
+	return TRUE;
+}
+
+static gboolean hub_recovery_meta_transform(GstBuffer *transbuf, GstMeta *meta,
+                                            GstBuffer *buffer, GQuark type, gpointer data)
+{
+	UNUSED_PARAMETER(transbuf);
+	UNUSED_PARAMETER(meta);
+	UNUSED_PARAMETER(buffer);
+	UNUSED_PARAMETER(type);
+	UNUSED_PARAMETER(data);
+	/* MUST return FALSE so branch-local recovery meta never leaks past appsrc */
+	return FALSE;
+}
+
+GType gst_hub_recovery_meta_api_get_type(void)
+{
+	static GType type = 0;
+	static const gchar *tags[] = { NULL };
+	if (g_once_init_enter(&type)) {
+		GType t = gst_meta_api_type_register("GstHubRecoveryMetaAPI", tags);
+		g_once_init_leave(&type, t);
+	}
+	return type;
+}
+
+const GstMetaInfo *gst_hub_recovery_meta_get_info(void)
+{
+	static const GstMetaInfo *meta_info = NULL;
+	if (g_once_init_enter(&meta_info)) {
+		const GstMetaInfo *mi = gst_meta_register(
+			GST_HUB_RECOVERY_META_API_TYPE,
+			"GstHubRecoveryMeta",
+			sizeof(GstHubRecoveryMeta),
+			hub_recovery_meta_init,
+			NULL,
+			hub_recovery_meta_transform);
+		g_once_init_leave(&meta_info, mi);
+	}
+	return meta_info;
+}
+
+GstHubRecoveryMeta *gst_buffer_add_hub_recovery_meta(GstBuffer *buffer, uint64_t branch_gen, uint64_t recovery_token)
+{
+	if (!buffer) return NULL;
+	GstHubRecoveryMeta *rm = (GstHubRecoveryMeta *)gst_buffer_add_meta(buffer, gst_hub_recovery_meta_get_info(), NULL);
+	if (rm) {
+		rm->branch_gen = branch_gen;
+		rm->recovery_token = recovery_token;
+	}
+	return rm;
+}
+
+GstHubRecoveryMeta *gst_buffer_get_hub_recovery_meta(GstBuffer *buffer)
+{
+	if (!buffer) return NULL;
+	return (GstHubRecoveryMeta *)gst_buffer_get_meta(buffer, GST_HUB_RECOVERY_META_API_TYPE);
+}
+
+/* --- Two explicit wake helpers (zero self-deadlock) --- */
+
+/* PRECONDITION: caller ALREADY holds hub->state_mutex */
+static void master_wake_state_worker_locked(gst_master_pipeline_t *hub, hub_track_t track)
+{
+	if (!hub || track >= HUB_TRACK_COUNT) return;
+	hub->tracks[track].state_wake_pending = true;
+	g_cond_signal(&hub->state_cond);
+}
+
+/* PRECONDITION: caller MUST NOT hold hub->state_mutex */
+void master_wake_state_worker(gst_master_pipeline_t *hub, hub_track_t track)
+{
+	if (!hub || track >= HUB_TRACK_COUNT) return;
+	g_mutex_lock(&hub->state_mutex);
+	master_wake_state_worker_locked(hub, track);
+	g_mutex_unlock(&hub->state_mutex);
+}
+
+/* Coalesced IDR request (min 250 ms interval) */
 void gst_master_pipeline_request_keyframe(gst_master_pipeline_t *hub)
 {
 	if (!hub || g_atomic_int_get(&hub->destroying)) return;
-	g_mutex_lock(&hub->branch_mutex);
-	GstElement *tee_ref = (hub->tee && !g_atomic_int_get(&hub->destroying)) ? gst_object_ref(hub->tee) : NULL;
-	g_mutex_unlock(&hub->branch_mutex);
-	if (!tee_ref) return;
+
+	uint64_t now = hub_now_ns();
+	g_mutex_lock(&hub->state_mutex);
+	hub_track_state_t *vt = &hub->tracks[HUB_TRACK_VIDEO];
+	if (vt->last_idr_req_ns > 0 && now > vt->last_idr_req_ns &&
+	    (now - vt->last_idr_req_ns) < HUB_IDR_COALESCE_NS) {
+		g_mutex_unlock(&hub->state_mutex);
+		return;
+	}
+	vt->last_idr_req_ns = now;
+	GstElement *sink_ref = (vt->appsink && !g_atomic_int_get(&hub->destroying))
+		? gst_object_ref(vt->appsink) : NULL;
+	g_mutex_unlock(&hub->state_mutex);
+
+	if (!sink_ref) {
+		/* Fallback to legacy tee if present (custom tee pipeline) */
+		g_mutex_lock(&hub->branch_mutex);
+		GstElement *tee_ref = (hub->tee && !g_atomic_int_get(&hub->destroying))
+			? gst_object_ref(hub->tee) : NULL;
+		g_mutex_unlock(&hub->branch_mutex);
+		if (tee_ref) {
+			GstEvent *ev = gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0);
+			gst_element_send_event(tee_ref, ev);
+			gst_object_unref(tee_ref);
+		}
+		return;
+	}
+
 	GstEvent *event = gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0);
-	gst_element_send_event(tee_ref, event);
-	gst_object_unref(tee_ref);
+	gst_element_send_event(sink_ref, event);
+	gst_object_unref(sink_ref);
+}
+
+/* --- AAC Encoder Probing (fallback order: fdkaacenc -> avenc_aac -> voaacenc) --- */
+
+const char *gst_master_pipeline_select_aac_encoder(void)
+{
+	if (gst_master_pipeline_element_available("fdkaacenc"))
+		return "fdkaacenc";
+	if (gst_master_pipeline_element_available("avenc_aac"))
+		return "avenc_aac";
+	if (gst_master_pipeline_element_available("voaacenc"))
+		return "voaacenc";
+	return NULL;
+}
+
+bool gst_master_pipeline_is_h265(gst_master_pipeline_t *hub)
+{
+	return hub && hub->is_h265;
+}
+
+GMainContext *gst_master_pipeline_get_main_context(gst_master_pipeline_t *hub)
+{
+	return hub ? hub->hub_main_ctx : NULL;
+}
+
+/* --- SPSC Queue Helpers --- */
+
+static void hub_spsc_queue_init(hub_spsc_queue_t *q, size_t cap)
+{
+	g_mutex_init(&q->lock);
+	hub_ring_ctrl_init(&q->ctrl, cap);
+	q->slots = g_new0(hub_spsc_slot_t, cap);
+	hub_latency_stats_init(&q->residence_stats);
+}
+
+static void hub_spsc_queue_clear_and_free(hub_spsc_queue_t *q)
+{
+	if (!q->slots) return;
+	g_mutex_lock(&q->lock);
+	for (size_t i = 0; i < q->ctrl.cap; i++) {
+		if (q->slots[i].sample) {
+			gst_sample_unref(q->slots[i].sample);
+			q->slots[i].sample = NULL;
+		}
+	}
+	g_mutex_unlock(&q->lock);
+	g_free(q->slots);
+	q->slots = NULL;
+	g_mutex_clear(&q->lock);
+}
+
+static bool hub_spsc_queues_all_empty_locked(gst_master_pipeline_t *hub)
+{
+	for (int t = 0; t < HUB_TRACK_COUNT; t++) {
+		g_mutex_lock(&hub->tracks[t].queue.lock);
+		size_t len = hub->tracks[t].queue.ctrl.len;
+		g_mutex_unlock(&hub->tracks[t].queue.lock);
+		if (len > 0)
+			return false;
+	}
+	return true;
+}
+
+static void hub_spsc_enqueue(gst_master_pipeline_t *hub, hub_track_t track, GstSample *sample, uint64_t cb_enter_ns)
+{
+	if (!hub || !sample || track >= HUB_TRACK_COUNT) {
+		if (sample) gst_sample_unref(sample);
+		return;
+	}
+
+	hub_spsc_queue_t *q = &hub->tracks[track].queue;
+	if (!q->slots) {
+		gst_sample_unref(sample);
+		return;
+	}
+
+	uint64_t now = hub_now_ns();
+	GstSample *evicted = NULL;
+	bool did_evict = false;
+	size_t evicted_idx = 0;
+
+	g_mutex_lock(&q->lock);
+	size_t slot = hub_ring_ctrl_push(&q->ctrl, &did_evict, &evicted_idx);
+	if (did_evict) {
+		evicted = q->slots[evicted_idx].sample;
+		q->slots[evicted_idx].sample = NULL;
+	}
+	q->slots[slot].sample = sample;
+	q->slots[slot].enqueue_ts_ns = now;
+	g_mutex_unlock(&q->lock);
+
+	/* Unref evicted sample OUTSIDE leaf lock */
+	if (evicted) {
+		if (track == HUB_TRACK_OPUS || track == HUB_TRACK_AAC) {
+			GstBuffer *ebuf = gst_sample_get_buffer(evicted);
+			uint64_t edur = (ebuf && GST_CLOCK_TIME_IS_VALID(GST_BUFFER_DURATION(ebuf)))
+				? GST_BUFFER_DURATION(ebuf) : 0;
+			int at = (track == HUB_TRACK_OPUS) ? HUB_AUDIO_OPUS : HUB_AUDIO_AAC;
+			g_mutex_lock(&hub->pts_mutex);
+			hub->audio_pts[at].drop_count++;
+			hub->audio_pts[at].dropped_duration_ns += edur;
+			hub->audio_pts[at].need_discont = true;
+			g_mutex_unlock(&hub->pts_mutex);
+		}
+		gst_sample_unref(evicted);
+	}
+
+	/* Lost-wakeup-safe dispatcher signal */
+	g_mutex_lock(&hub->dispatch_mutex);
+	hub->dispatch_wake_pending = true;
+	g_cond_signal(&hub->dispatch_cond);
+	g_mutex_unlock(&hub->dispatch_mutex);
+
+	if (track == HUB_TRACK_VIDEO) {
+		uint64_t enq_ns = hub_now_ns();
+		if (enq_ns >= cb_enter_ns) {
+			g_mutex_lock(&hub->dispatch_mutex);
+			hub_latency_stats_record(&hub->enqueue_latency, enq_ns - cb_enter_ns);
+			g_mutex_unlock(&hub->dispatch_mutex);
+		}
+	}
+}
+
+/* --- Master appsink new_sample callback (single producer per SPSC queue) --- */
+
+typedef struct {
+	gst_master_pipeline_t *hub;
+	hub_track_t            track;
+} hub_appsink_ctx_t;
+
+static GstFlowReturn master_appsink_new_sample(GstAppSink *appsink, gpointer user_data)
+{
+	uint64_t cb_enter_ns = hub_now_ns();
+	hub_appsink_ctx_t *ctx = (hub_appsink_ctx_t *)user_data;
+	if (!ctx || !ctx->hub)
+		return GST_FLOW_OK;
+
+	gst_master_pipeline_t *hub = ctx->hub;
+	if (g_atomic_int_get(&hub->destroying))
+		return GST_FLOW_FLUSHING;
+
+	GstSample *sample = gst_app_sink_pull_sample(appsink);
+	if (!sample)
+		return GST_FLOW_OK;
+
+	/* Compare gst_app_sink_get_dropped() delta on every new_sample() */
+	guint64 dropped_now = gst_app_sink_get_dropped(appsink);
+	hub_track_state_t *ts = &hub->tracks[ctx->track];
+	if (dropped_now > ts->last_appsink_dropped) {
+		uint64_t delta = dropped_now - ts->last_appsink_dropped;
+		ts->last_appsink_dropped = dropped_now;
+		ts->appsink_dropped_delta += delta;
+		if (ctx->track == HUB_TRACK_VIDEO) {
+			g_atomic_int_set(&hub->master_waiting_for_idr, 1);
+			if (hub->idr_wait_start_ns == 0)
+				hub->idr_wait_start_ns = cb_enter_ns;
+			gst_master_pipeline_request_keyframe(hub);
+		} else {
+			int at = (ctx->track == HUB_TRACK_OPUS) ? HUB_AUDIO_OPUS : HUB_AUDIO_AAC;
+			g_mutex_lock(&hub->pts_mutex);
+			hub->audio_pts[at].drop_count += delta;
+			hub->audio_pts[at].need_discont = true;
+			g_mutex_unlock(&hub->pts_mutex);
+		}
+	}
+
+	hub_spsc_enqueue(hub, ctx->track, sample, cb_enter_ns);
+	return GST_FLOW_OK;
+}
+
+static void hub_appsink_ctx_destroy(gpointer user_data)
+{
+	g_free(user_data);
+}
+
+static void attach_master_appsink_callbacks(gst_master_pipeline_t *hub, hub_track_t track, GstElement *appsink)
+{
+	if (!hub || !appsink) return;
+	hub_appsink_ctx_t *ctx = g_new0(hub_appsink_ctx_t, 1);
+	ctx->hub = hub;
+	ctx->track = track;
+	GstAppSinkCallbacks cbs = { 0 };
+	cbs.new_sample = master_appsink_new_sample;
+	gst_app_sink_set_callbacks(GST_APP_SINK(appsink), &cbs, ctx, hub_appsink_ctx_destroy);
+}
+
+/* --- Immutable pipe_gen Bus Watch for Master Pipelines --- */
+
+typedef struct {
+	gst_master_pipeline_t *hub;
+	hub_track_t            track;
+	uint64_t               pipe_gen;
+} hub_bus_watch_ctx_t;
+
+static gboolean master_track_bus_watch(GstBus *bus, GstMessage *msg, gpointer user_data)
+{
+	UNUSED_PARAMETER(bus);
+	hub_bus_watch_ctx_t *ctx = (hub_bus_watch_ctx_t *)user_data;
+	if (!ctx || !ctx->hub)
+		return G_SOURCE_REMOVE;
+
+	gst_master_pipeline_t *hub = ctx->hub;
+	GstMessageType mtype = GST_MESSAGE_TYPE(msg);
+
+	if (mtype == GST_MESSAGE_ERROR) {
+		GError *err = NULL;
+		gchar *dbg = NULL;
+		gst_message_parse_error(msg, &err, &dbg);
+
+		g_mutex_lock(&hub->state_mutex);
+		hub_track_state_t *ts = &hub->tracks[ctx->track];
+		if (ctx->pipe_gen == ts->pipe_gen) {
+			blog(LOG_ERROR, "[obs-gstreamer-master] Master '%s' pipeline ERROR (gen=%" G_GUINT64_FORMAT "): %s (debug: %s)",
+				hub_track_name(ctx->track), ctx->pipe_gen,
+				err ? err->message : "unknown", dbg ? dbg : "none");
+			hub_state_ctrl_on_bus_error(&ts->ctrl, ctx->pipe_gen);
+			if (ctx->track == HUB_TRACK_VIDEO)
+				g_atomic_int_set(&hub->pipeline_failed, 1);
+			master_wake_state_worker_locked(hub, ctx->track);
+		}
+		g_mutex_unlock(&hub->state_mutex);
+
+		g_clear_error(&err);
+		g_free(dbg);
+	} else if (mtype == GST_MESSAGE_ASYNC_DONE || mtype == GST_MESSAGE_STATE_CHANGED) {
+		if (mtype == GST_MESSAGE_STATE_CHANGED) {
+			g_mutex_lock(&hub->state_mutex);
+			GstElement *pipe_ptr = hub->tracks[ctx->track].pipe;
+			bool match = (ctx->pipe_gen == hub->tracks[ctx->track].pipe_gen &&
+			              pipe_ptr && GST_MESSAGE_SRC(msg) == GST_OBJECT(pipe_ptr));
+			if (match)
+				master_wake_state_worker_locked(hub, ctx->track);
+			g_mutex_unlock(&hub->state_mutex);
+		} else {
+			g_mutex_lock(&hub->state_mutex);
+			if (ctx->pipe_gen == hub->tracks[ctx->track].pipe_gen)
+				master_wake_state_worker_locked(hub, ctx->track);
+			g_mutex_unlock(&hub->state_mutex);
+		}
+	}
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void attach_master_bus_watch(gst_master_pipeline_t *hub, hub_track_t track, GstElement *pipe, uint64_t pipe_gen)
+{
+	if (!hub || !pipe || !hub->hub_main_ctx) return;
+	GstBus *bus = gst_element_get_bus(pipe);
+	if (!bus) return;
+
+	GSource *src = gst_bus_create_watch(bus);
+	hub_bus_watch_ctx_t *ctx = g_new0(hub_bus_watch_ctx_t, 1);
+	ctx->hub = hub;
+	ctx->track = track;
+	ctx->pipe_gen = pipe_gen;
+	g_source_set_callback(src, (GSourceFunc)master_track_bus_watch, ctx, g_free);
+	g_source_attach(src, hub->hub_main_ctx);
+
+	g_mutex_lock(&hub->state_mutex);
+	if (hub->tracks[track].bus_source) {
+		g_source_destroy(hub->tracks[track].bus_source);
+		g_source_unref(hub->tracks[track].bus_source);
+	}
+	hub->tracks[track].bus_source = src;
+	g_mutex_unlock(&hub->state_mutex);
+
+	gst_object_unref(bus);
+}
+
+/* --- Hub GMainContext Thread --- */
+
+static gpointer hub_main_loop_thread(gpointer data)
+{
+	gst_master_pipeline_t *hub = (gst_master_pipeline_t *)data;
+	g_main_context_push_thread_default(hub->hub_main_ctx);
+	g_main_loop_run(hub->hub_main_loop);
+	g_main_context_pop_thread_default(hub->hub_main_ctx);
+	return NULL;
+}
+
+/* --- On-Demand Audio Master Pipelines (Opus & AAC) --- */
+
+static bool create_audio_master_pipeline(gst_master_pipeline_t *hub, hub_track_t track)
+{
+	if (!hub || (track != HUB_TRACK_OPUS && track != HUB_TRACK_AAC))
+		return false;
+
+	struct obs_audio_info oai;
+	if (!obs_get_audio_info(&oai)) {
+		blog(LOG_WARNING, "[obs-gstreamer-master] OBS audio info unavailable for %s master pipeline",
+			hub_track_name(track));
+		return false;
+	}
+	uint32_t sample_rate = oai.samples_per_sec > 0 ? oai.samples_per_sec : 48000;
+	uint32_t channels = (uint32_t)get_audio_channels(oai.speakers);
+	if (channels == 0) channels = 2;
+
+	gchar *desc = NULL;
+	const char *chosen_enc = NULL;
+	if (track == HUB_TRACK_OPUS) {
+		if (!gst_master_pipeline_element_available("opusenc")) {
+			blog(LOG_ERROR, "[obs-gstreamer-master] opusenc unavailable; Opus master pipeline cannot start");
+			return false;
+		}
+		chosen_enc = "opusenc";
+		desc = g_strdup_printf(
+			"appsrc name=audio_appsrc is-live=true format=GST_FORMAT_TIME do-timestamp=false block=false "
+			"leaky-type=downstream min-latency=0 max-bytes=0 max-time=0 max-buffers=16 "
+			"caps=\"audio/x-raw,format=F32LE,layout=interleaved,rate=%u,channels=%u\" ! "
+			"audioconvert ! audioresample ! "
+			"opusenc bitrate=128000 frame-size=20 audio-type=generic ! "
+			"audio/x-opus ! "
+			"appsink name=audio_appsink sync=false emit-signals=false leaky-type=downstream max-buffers=4",
+			sample_rate, channels);
+	} else {
+		chosen_enc = gst_master_pipeline_select_aac_encoder();
+		if (!chosen_enc) {
+			blog(LOG_ERROR, "[obs-gstreamer-master] No AAC encoder available (tried fdkaacenc, avenc_aac, voaacenc)");
+			return false;
+		}
+		if (!gst_master_pipeline_element_available("aacparse")) {
+			blog(LOG_ERROR, "[obs-gstreamer-master] aacparse unavailable; AAC master pipeline cannot start");
+			return false;
+		}
+		desc = g_strdup_printf(
+			"appsrc name=audio_appsrc is-live=true format=GST_FORMAT_TIME do-timestamp=false block=false "
+			"leaky-type=downstream min-latency=0 max-bytes=0 max-time=0 max-buffers=16 "
+			"caps=\"audio/x-raw,format=F32LE,layout=interleaved,rate=%u,channels=%u\" ! "
+			"audioconvert ! audioresample ! "
+			"%s bitrate=128000 ! aacparse ! "
+			"audio/x-aac,stream-format=raw ! "
+			"appsink name=audio_appsink sync=false emit-signals=false leaky-type=downstream max-buffers=4",
+			sample_rate, channels, chosen_enc);
+	}
+
+	GError *err = NULL;
+	GstElement *pipe = gstreamer_parse_launch_checked(desc, &err);
+	g_free(desc);
+	if (err || !pipe) {
+		blog(LOG_ERROR, "[obs-gstreamer-master] Failed to create %s master pipeline: %s",
+			hub_track_name(track), err ? err->message : "parse error");
+		g_clear_error(&err);
+		if (pipe) gst_object_unref(pipe);
+		return false;
+	}
+
+	GstElement *asrc = gst_bin_get_by_name(GST_BIN(pipe), "audio_appsrc");
+	GstElement *asink = gst_bin_get_by_name(GST_BIN(pipe), "audio_appsink");
+	if (!asrc || !asink) {
+		if (asrc) gst_object_unref(asrc);
+		if (asink) gst_object_unref(asink);
+		gst_object_unref(pipe);
+		return false;
+	}
+
+	if (hub->clock)
+		gst_pipeline_use_clock(GST_PIPELINE(pipe), hub->clock);
+
+	attach_master_appsink_callbacks(hub, track, asink);
+
+	g_mutex_lock(&hub->state_mutex);
+	hub_track_state_t *ts = &hub->tracks[track];
+	ts->pipe_gen++;
+	ts->encoder_gen++;
+	ts->ctrl.pipe_gen = ts->pipe_gen;
+	ts->pipe = pipe;
+	ts->appsrc = asrc;
+	ts->appsink = asink;
+	g_free(ts->selected_encoder);
+	ts->selected_encoder = g_strdup(chosen_enc);
+	uint64_t pgen = ts->pipe_gen;
+	g_mutex_unlock(&hub->state_mutex);
+
+	attach_master_bus_watch(hub, track, pipe, pgen);
+
+	g_mutex_lock(&hub->pts_mutex);
+	hub->audio_sample_rate = sample_rate;
+	hub->audio_channels = channels;
+	g_mutex_unlock(&hub->pts_mutex);
+
+	blog(LOG_INFO, "[obs-gstreamer-master] Created on-demand %s master pipeline (encoder=%s, %u Hz, %u ch)",
+		hub_track_name(track), chosen_enc, sample_rate, channels);
+	return true;
+}
+
+static void push_obs_audio_to_track(gst_master_pipeline_t *hub, hub_track_t track,
+                                    struct audio_data *frame, uint32_t sample_rate,
+                                    uint32_t channels, uint64_t mapped_pts, uint32_t trim_frames)
+{
+	if (!hub || !frame || trim_frames >= frame->frames)
+		return;
+
+	g_mutex_lock(&hub->state_mutex);
+	hub_track_state_t *ts = &hub->tracks[track];
+	if (ts->active_subs <= 0 || !ts->appsrc || g_atomic_int_get(&hub->destroying)) {
+		g_mutex_unlock(&hub->state_mutex);
+		return;
+	}
+	GstElement *asrc_ref = gst_object_ref(ts->appsrc);
+	g_mutex_unlock(&hub->state_mutex);
+
+	uint32_t out_frames = frame->frames - trim_frames;
+	size_t total_size = (size_t)out_frames * (size_t)channels * sizeof(float);
+	GstBuffer *buf = gst_buffer_new_allocate(NULL, total_size, NULL);
+	if (!buf) {
+		gst_object_unref(asrc_ref);
+		return;
+	}
+
+	GstMapInfo map;
+	if (gst_buffer_map(buf, &map, GST_MAP_WRITE)) {
+		float *dst = (float *)map.data;
+		for (uint32_t f = trim_frames; f < frame->frames; f++) {
+			for (uint32_t c = 0; c < channels; c++) {
+				if (frame->data[c]) {
+					const float *src = (const float *)frame->data[c];
+					*dst++ = src[f];
+				} else {
+					*dst++ = 0.0f;
+				}
+			}
+		}
+		gst_buffer_unmap(buf, &map);
+	}
+
+	uint64_t dur = gst_util_uint64_scale_int(out_frames, GST_SECOND, sample_rate);
+	bool need_discont = false;
+	int at = (track == HUB_TRACK_OPUS) ? HUB_AUDIO_OPUS : HUB_AUDIO_AAC;
+	g_mutex_lock(&hub->pts_mutex);
+	uint64_t final_pts = hub_audio_clamp_pts(&hub->audio_pts[at], mapped_pts, dur, &need_discont);
+	g_mutex_unlock(&hub->pts_mutex);
+
+	GST_BUFFER_PTS(buf) = final_pts;
+	GST_BUFFER_DTS(buf) = final_pts;
+	GST_BUFFER_DURATION(buf) = dur;
+	if (need_discont)
+		GST_BUFFER_FLAG_SET(buf, GST_BUFFER_FLAG_DISCONT);
+
+	gst_app_src_push_buffer(GST_APP_SRC(asrc_ref), buf);
+	gst_object_unref(asrc_ref);
+}
+
+static void hub_obs_audio_callback(void *param, size_t mix_idx, struct audio_data *frame)
+{
+	UNUSED_PARAMETER(mix_idx);
+	gst_master_pipeline_t *hub = (gst_master_pipeline_t *)param;
+	if (!hub || !frame || frame->frames == 0 || g_atomic_int_get(&hub->destroying))
+		return;
+
+	/* Fast early return when both audio counts == 0 */
+	g_mutex_lock(&hub->state_mutex);
+	bool need_opus = (hub->tracks[HUB_TRACK_OPUS].active_subs > 0);
+	bool need_aac = (hub->tracks[HUB_TRACK_AAC].active_subs > 0);
+	g_mutex_unlock(&hub->state_mutex);
+	if (!need_opus && !need_aac)
+		return;
+
+	struct obs_audio_info oai;
+	if (!obs_get_audio_info(&oai) || oai.samples_per_sec == 0)
+		return;
+	uint32_t channels = (uint32_t)get_audio_channels(oai.speakers);
+	if (channels == 0) return;
+
+	g_mutex_lock(&hub->pts_mutex);
+	if (!hub->has_first_pts) {
+		g_mutex_unlock(&hub->pts_mutex);
+		return;
+	}
+	uint64_t first_obs = hub->first_obs_pts;
+	uint64_t base_rt = hub->gst_base_running_time;
+	if (!hub->audio_domain_checked && hub->last_obs_video_ts_ns > 0 && frame->timestamp > 0) {
+		int64_t diff = (int64_t)hub->last_obs_video_ts_ns - (int64_t)frame->timestamp;
+		/* If > 10s divergence, apply domain offset conversion; otherwise shared OBS monotonic clock */
+		hub->audio_domain_offset_ns = (diff > 10000000000LL || diff < -10000000000LL) ? diff : 0;
+		hub->audio_domain_checked = true;
+		if (hub->audio_domain_offset_ns != 0) {
+			blog(LOG_WARNING, "[obs-gstreamer-master] OBS audio/video timestamp domains diverged by %" G_GINT64_FORMAT " ns; applying offset",
+				hub->audio_domain_offset_ns);
+		}
+	}
+	int64_t domain_off = hub->audio_domain_offset_ns;
+	g_mutex_unlock(&hub->pts_mutex);
+
+	uint64_t audio_ts = (uint64_t)((int64_t)frame->timestamp + domain_off);
+	uint64_t mapped_pts = 0;
+	uint32_t trim_frames = 0;
+	if (audio_ts < first_obs) {
+		uint64_t delta_ns = first_obs - audio_ts;
+		trim_frames = hub_pcm_trim_frames_ceil(delta_ns, oai.samples_per_sec, frame->frames);
+		if (trim_frames >= frame->frames)
+			return;
+		mapped_pts = base_rt;
+	} else {
+		mapped_pts = base_rt + (audio_ts - first_obs);
+	}
+
+	if (need_opus)
+		push_obs_audio_to_track(hub, HUB_TRACK_OPUS, frame, oai.samples_per_sec, channels, mapped_pts, trim_frames);
+	if (need_aac)
+		push_obs_audio_to_track(hub, HUB_TRACK_AAC, frame, oai.samples_per_sec, channels, mapped_pts, trim_frames);
+}
+
+static void hub_ensure_obs_audio_connected(gst_master_pipeline_t *hub)
+{
+	if (!hub || g_atomic_int_get(&hub->destroying)) return;
+	g_mutex_lock(&hub->pts_mutex);
+	bool already = hub->obs_audio_connected;
+	if (!already)
+		hub->obs_audio_connected = true;
+	g_mutex_unlock(&hub->pts_mutex);
+	if (already) return;
+
+	audio_t *audio = obs_get_audio();
+	if (!audio) return;
+	struct obs_audio_info oai;
+	if (!obs_get_audio_info(&oai)) return;
+
+	struct audio_convert_info conv;
+	memset(&conv, 0, sizeof(conv));
+	conv.samples_per_sec = oai.samples_per_sec;
+	conv.format = AUDIO_FORMAT_FLOAT_PLANAR;
+	conv.speakers = oai.speakers;
+	audio_output_connect(audio, 0, &conv, hub_obs_audio_callback, hub);
+	blog(LOG_INFO, "[obs-gstreamer-master] Connected on-demand OBS raw audio tap (%u Hz)", oai.samples_per_sec);
+}
+
+static void hub_disconnect_obs_audio(gst_master_pipeline_t *hub)
+{
+	if (!hub) return;
+	g_mutex_lock(&hub->pts_mutex);
+	bool connected = hub->obs_audio_connected;
+	hub->obs_audio_connected = false;
+	g_mutex_unlock(&hub->pts_mutex);
+	if (!connected) return;
+
+	audio_t *audio = obs_get_audio();
+	if (audio)
+		audio_output_disconnect(audio, 0, hub_obs_audio_callback, hub);
+}
+
+/* --- Single-Owner Event-Driven State Worker Thread --- */
+
+static GstState hub_pstate_to_gst(hub_pstate_t s)
+{
+	switch (s) {
+	case HUB_PSTATE_NULL:    return GST_STATE_NULL;
+	case HUB_PSTATE_READY:   return GST_STATE_READY;
+	case HUB_PSTATE_PAUSED:  return GST_STATE_PAUSED;
+	case HUB_PSTATE_PLAYING: return GST_STATE_PLAYING;
+	default:                 return GST_STATE_PAUSED;
+	}
+}
+
+static hub_pstate_t gst_to_hub_pstate(GstState s)
+{
+	switch (s) {
+	case GST_STATE_NULL:    return HUB_PSTATE_NULL;
+	case GST_STATE_READY:   return HUB_PSTATE_READY;
+	case GST_STATE_PAUSED:  return HUB_PSTATE_PAUSED;
+	case GST_STATE_PLAYING: return HUB_PSTATE_PLAYING;
+	default:                return HUB_PSTATE_PAUSED;
+	}
+}
+
+static bool any_track_wake_pending_locked(gst_master_pipeline_t *hub)
+{
+	for (int t = 0; t < HUB_TRACK_COUNT; t++) {
+		if (hub->tracks[t].state_wake_pending)
+			return true;
+	}
+	return false;
+}
+
+static gpointer master_state_worker_thread(gpointer data)
+{
+	gst_master_pipeline_t *hub = (gst_master_pipeline_t *)data;
+	while (true) {
+		g_mutex_lock(&hub->state_mutex);
+		while (!hub->state_stop && !any_track_wake_pending_locked(hub)) {
+			g_cond_wait(&hub->state_cond, &hub->state_mutex);
+		}
+		if (hub->state_stop) {
+			g_mutex_unlock(&hub->state_mutex);
+			break;
+		}
+
+		for (int t = 0; t < HUB_TRACK_COUNT; t++) {
+			hub_track_state_t *ts = &hub->tracks[t];
+			if (!ts->state_wake_pending)
+				continue;
+
+			uint64_t req_gen = ts->ctrl.state_generation;
+			GstElement *pipe_ref = ts->pipe ? gst_object_ref(ts->pipe) : NULL;
+			bool need_create_audio = (!pipe_ref && (t == HUB_TRACK_OPUS || t == HUB_TRACK_AAC) &&
+			                          ts->active_subs > 0 && !ts->ctrl.pipeline_failed);
+			ts->state_wake_pending = false;
+			g_mutex_unlock(&hub->state_mutex);
+
+			if (need_create_audio) {
+				if (!create_audio_master_pipeline(hub, (hub_track_t)t)) {
+					g_mutex_lock(&hub->state_mutex);
+					ts->ctrl.pipeline_failed = true;
+					continue;
+				}
+				g_mutex_lock(&hub->state_mutex);
+				pipe_ref = ts->pipe ? gst_object_ref(ts->pipe) : NULL;
+				g_mutex_unlock(&hub->state_mutex);
+			}
+
+			if (!pipe_ref) {
+				g_mutex_lock(&hub->state_mutex);
+				continue;
+			}
+
+			/* Unlocked single non-blocking query + conditional set_state loop (NO busy-loop!) */
+			bool set_failed = false;
+			bool notify = false;
+			bool notify_active = false;
+			gst_master_state_cb cb = NULL;
+			gpointer ud = NULL;
+
+			for (int iter = 0; iter < 4; iter++) {
+				GstState cur = GST_STATE_VOID_PENDING, pend = GST_STATE_VOID_PENDING;
+				gst_element_get_state(pipe_ref, &cur, &pend, 0);
+				bool has_pend = (pend != GST_STATE_VOID_PENDING);
+
+				bool do_set = false;
+				bool new_epoch = false;
+				hub_pstate_t target = HUB_PSTATE_PAUSED;
+
+				g_mutex_lock(&hub->state_mutex);
+				bool park = hub_state_ctrl_reconcile(
+					&ts->ctrl,
+					req_gen,
+					gst_to_hub_pstate(cur),
+					has_pend,
+					gst_to_hub_pstate(pend),
+					set_failed,
+					&do_set,
+					&target,
+					&new_epoch);
+				if (t == HUB_TRACK_VIDEO && new_epoch) {
+					cb = hub->state_cb;
+					ud = hub->state_user_data;
+					notify = (cb != NULL);
+					notify_active = true;
+				} else if (t == HUB_TRACK_VIDEO && !has_pend && cur == GST_STATE_PAUSED && ts->active_subs == 0) {
+					cb = hub->state_cb;
+					ud = hub->state_user_data;
+					notify = (cb != NULL);
+					notify_active = false;
+				}
+				req_gen = ts->ctrl.state_generation;
+				g_mutex_unlock(&hub->state_mutex);
+
+				if (park || !do_set)
+					break;
+
+				GstStateChangeReturn ret = gst_element_set_state(pipe_ref, hub_pstate_to_gst(target));
+				set_failed = (ret == GST_STATE_CHANGE_FAILURE);
+				blog(set_failed ? LOG_ERROR : LOG_INFO,
+					"[obs-gstreamer-master] State worker set_state(%s -> %s) = %s",
+					hub_track_name((hub_track_t)t),
+					gst_element_state_get_name(hub_pstate_to_gst(target)),
+					gst_element_state_change_return_get_name(ret));
+
+				/* Single unlocked non-blocking get_state() after set_state(); if ASYNC, next iter parks on cond */
+				GstState q_cur = GST_STATE_VOID_PENDING, q_pend = GST_STATE_VOID_PENDING;
+				gst_element_get_state(pipe_ref, &q_cur, &q_pend, 0);
+				if (q_pend != GST_STATE_VOID_PENDING) {
+					g_mutex_lock(&hub->state_mutex);
+					bool stale_diff = (req_gen != ts->ctrl.state_generation);
+					ts->ctrl.pending_async = true;
+					ts->ctrl.pending_target = gst_to_hub_pstate(q_pend);
+					ts->state_wake_pending = false;
+					g_mutex_unlock(&hub->state_mutex);
+					if (!stale_diff)
+						break;
+				}
+			}
+
+			gst_object_unref(pipe_ref);
+			if (notify && cb)
+				cb(notify_active, ud);
+
+			g_mutex_lock(&hub->state_mutex);
+		}
+		g_mutex_unlock(&hub->state_mutex);
+	}
+	return NULL;
+}
+
+/* --- Non-Double-Counted Teardown Worker Pool --- */
+
+typedef struct {
+	hub_td_job_t          job;
+	char                 *name;
+	GstElement           *branch_pipe;
+	GstElement           *video_appsrc;
+	GstElement           *audio_appsrc;
+	gst_hub_subscriber_t *sub;
+	bool                  finalize_eos;
+} hub_teardown_bundle_t;
+
+static void teardown_bundle_unref_all(hub_teardown_bundle_t *b)
+{
+	if (!b) return;
+	if (b->sub) {
+		g_mutex_lock(&b->sub->lock);
+		b->sub->video_appsrc = NULL;
+		b->sub->audio_appsrc = NULL;
+		g_mutex_unlock(&b->sub->lock);
+		gst_hub_subscriber_unref(b->sub);
+		b->sub = NULL;
+	}
+	if (b->video_appsrc) {
+		gst_object_unref(b->video_appsrc);
+		b->video_appsrc = NULL;
+	}
+	if (b->audio_appsrc) {
+		gst_object_unref(b->audio_appsrc);
+		b->audio_appsrc = NULL;
+	}
+	if (b->branch_pipe) {
+		gst_object_unref(b->branch_pipe);
+		b->branch_pipe = NULL;
+	}
+	g_free(b->name);
+	b->name = NULL;
+}
+
+static gpointer hub_teardown_worker_thread(gpointer data)
+{
+	gst_master_pipeline_t *hub = (gst_master_pipeline_t *)data;
+	while (true) {
+		g_mutex_lock(&hub->teardown_mutex);
+		while (!hub->teardown_stop && g_queue_is_empty(hub->teardown_queue)) {
+			g_cond_wait(&hub->teardown_cond, &hub->teardown_mutex);
+		}
+		if (hub->teardown_stop && g_queue_is_empty(hub->teardown_queue)) {
+			g_mutex_unlock(&hub->teardown_mutex);
+			break;
+		}
+		hub_teardown_bundle_t *b = (hub_teardown_bundle_t *)g_queue_pop_head(hub->teardown_queue);
+		if (!b) {
+			g_mutex_unlock(&hub->teardown_mutex);
+			continue;
+		}
+		if (!hub_td_budget_start_run(&hub->td_budget, &b->job)) {
+			g_queue_push_head(hub->teardown_queue, b);
+			g_cond_wait(&hub->teardown_cond, &hub->teardown_mutex);
+			g_mutex_unlock(&hub->teardown_mutex);
+			continue;
+		}
+		bool shutting_down = hub->teardown_stop;
+		g_mutex_unlock(&hub->teardown_mutex);
+
+		uint64_t t_start = hub_now_ns();
+
+		/* Step 6: Single-owner EOS wait (e.g. MKV) */
+		if (b->finalize_eos && b->branch_pipe) {
+			if (b->video_appsrc)
+				gst_app_src_end_of_stream(GST_APP_SRC(b->video_appsrc));
+			if (b->audio_appsrc)
+				gst_app_src_end_of_stream(GST_APP_SRC(b->audio_appsrc));
+			GstBus *bus = gst_element_get_bus(b->branch_pipe);
+			if (bus) {
+				GstClockTime wait_ns = shutting_down
+					? (2 * GST_SECOND)
+					: (GstClockTime)HUB_TEARDOWN_EOS_WAIT_NS;
+				GstMessage *m = gst_bus_timed_pop_filtered(bus, wait_ns,
+					(GstMessageType)(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+				if (m)
+					gst_message_unref(m);
+				else
+					blog(LOG_WARNING, "[obs-gstreamer-master] EOS finalize wait timed out for branch '%s'",
+						b->name ? b->name : "branch");
+				gst_object_unref(bus);
+			}
+		}
+
+		/* Step 7: Blocking set_state(NULL) + confirm cur == NULL */
+		GstState cur = GST_STATE_NULL;
+		GstStateChangeReturn ret = GST_STATE_CHANGE_SUCCESS;
+		if (b->branch_pipe) {
+			ret = gst_element_set_state(b->branch_pipe, GST_STATE_NULL);
+			GstState pend = GST_STATE_VOID_PENDING;
+			if (ret == GST_STATE_CHANGE_ASYNC)
+				gst_element_get_state(b->branch_pipe, &cur, &pend, 2 * GST_SECOND);
+			else
+				gst_element_get_state(b->branch_pipe, &cur, &pend, 0);
+		}
+
+		uint64_t elapsed_ms = (hub_now_ns() - t_start) / 1000000ULL;
+		if (ret == GST_STATE_CHANGE_FAILURE || cur != GST_STATE_NULL) {
+			/* Transition RUNNING -> STUCK_REAPER (keeps retained_bundles, frees worker slot) */
+			blog(LOG_ERROR, "[obs-gstreamer-master] Branch '%s' stuck in state %s (ret=%s); retaining in STUCK_REAPER",
+				b->name ? b->name : "branch",
+				gst_element_state_get_name(cur),
+				gst_element_state_change_return_get_name(ret));
+			g_mutex_lock(&hub->teardown_mutex);
+			hub_td_budget_mark_stuck_reaper(&hub->td_budget, &b->job);
+			if (elapsed_ms > hub->max_teardown_ms)
+				hub->max_teardown_ms = elapsed_ms;
+			if (hub->stuck_reaper_list)
+				g_ptr_array_add(hub->stuck_reaper_list, b);
+			g_cond_broadcast(&hub->teardown_cond);
+			g_mutex_unlock(&hub->teardown_mutex);
+			continue;
+		}
+
+		/* Step 8: Final unrefs ONLY when cur == GST_STATE_NULL */
+		teardown_bundle_unref_all(b);
+
+		g_mutex_lock(&hub->teardown_mutex);
+		hub_td_budget_mark_done(&hub->td_budget, &b->job);
+		if (elapsed_ms > hub->max_teardown_ms)
+			hub->max_teardown_ms = elapsed_ms;
+		g_cond_broadcast(&hub->teardown_cond);
+		g_mutex_unlock(&hub->teardown_mutex);
+		g_free(b);
+	}
+	return NULL;
+}
+
+bool gst_master_pipeline_submit_teardown(
+	gst_master_pipeline_t *hub,
+	const char *name,
+	GstElement *branch_pipe,
+	GstElement *video_appsrc,
+	GstElement *audio_appsrc,
+	gst_hub_subscriber_t *sub,
+	bool finalize_eos)
+{
+	if (!hub) {
+		if (sub) gst_hub_subscriber_unref(sub);
+		if (video_appsrc) gst_object_unref(video_appsrc);
+		if (audio_appsrc) gst_object_unref(audio_appsrc);
+		if (branch_pipe) {
+			gst_element_set_state(branch_pipe, GST_STATE_NULL);
+			gst_object_unref(branch_pipe);
+		}
+		return false;
+	}
+
+	hub_teardown_bundle_t *b = g_new0(hub_teardown_bundle_t, 1);
+	b->name = g_strdup(name ? name : "branch");
+	b->branch_pipe = branch_pipe;
+	b->video_appsrc = video_appsrc;
+	b->audio_appsrc = audio_appsrc;
+	b->sub = sub;
+	b->finalize_eos = finalize_eos;
+
+	g_mutex_lock(&hub->teardown_mutex);
+	bool admitted = hub_td_budget_reserve(&hub->td_budget, &b->job);
+	if (!admitted) {
+		bool shutting_down = hub->teardown_stop || (g_atomic_int_get(&hub->destroying) != 0);
+		if (shutting_down && hub->shutdown_overflow_list) {
+			/* Table §3.3 Case 5: park in shutdown-overflow retained list (never force-unref) */
+			hub->td_budget.overflow_count++;
+			g_ptr_array_add(hub->shutdown_overflow_list, b);
+			blog(LOG_ERROR, "[obs-gstreamer-master] Teardown pool full at shutdown; parking '%s' in overflow list",
+				b->name);
+			g_mutex_unlock(&hub->teardown_mutex);
+			return false;
+		}
+		g_mutex_unlock(&hub->teardown_mutex);
+		blog(LOG_ERROR, "[obs-gstreamer-master] Teardown pool full (retained=%d hung=%d); rejecting '%s'",
+			hub->td_budget.retained_bundles, hub->td_budget.hung_worker_count, b->name);
+		teardown_bundle_unref_all(b);
+		g_free(b);
+		return false;
+	}
+
+	if (!hub->teardown_queue) {
+		hub_td_budget_rollback(&hub->td_budget, &b->job);
+		g_mutex_unlock(&hub->teardown_mutex);
+		teardown_bundle_unref_all(b);
+		g_free(b);
+		return false;
+	}
+
+	g_queue_push_tail(hub->teardown_queue, b);
+	g_cond_signal(&hub->teardown_cond);
+	g_mutex_unlock(&hub->teardown_mutex);
+	return true;
+}
+
+/* --- Subscriber Lifecycle, Order-Independent Probe & Fair Dispatcher --- */
+
+gst_hub_subscriber_t *gst_hub_subscriber_ref(gst_hub_subscriber_t *sub)
+{
+	if (!sub) return NULL;
+	g_atomic_int_inc(&sub->refcount);
+	return sub;
+}
+
+void gst_hub_subscriber_unref(gst_hub_subscriber_t *sub)
+{
+	if (!sub || !g_atomic_int_dec_and_test(&sub->refcount))
+		return;
+	g_cond_clear(&sub->drain_cond);
+	g_mutex_clear(&sub->lock);
+	g_free(sub->name);
+	if (sub->error_user_data_destroy && sub->error_user_data)
+		sub->error_user_data_destroy(sub->error_user_data);
+	g_free(sub);
+}
+
+/* appsrc src-pad probe: takes ONLY sub->lock (never blocks, tears down, or calls set_state) */
+static GstPadProbeReturn sub_video_src_pad_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+	UNUSED_PARAMETER(pad);
+	gst_hub_subscriber_t *sub = (gst_hub_subscriber_t *)user_data;
+	GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+	if (!sub || !buf)
+		return GST_PAD_PROBE_OK;
+
+	GstHubRecoveryMeta *rm = gst_buffer_get_hub_recovery_meta(buf);
+	if (!rm)
+		return GST_PAD_PROBE_OK;
+
+	g_mutex_lock(&sub->lock);
+	if (hub_recov_on_probe(&sub->recov, rm->branch_gen, rm->recovery_token)) {
+		blog(LOG_INFO, "[obs-gstreamer-master] Subscriber '%s' recovery IDR confirmed by probe (token=%" G_GUINT64_FORMAT ")",
+			sub->name ? sub->name : "sub", rm->recovery_token);
+	}
+	g_mutex_unlock(&sub->lock);
+	return GST_PAD_PROBE_OK;
+}
+
+static void hub_update_track_counts(gst_master_pipeline_t *hub,
+                                    int dv, int d_opus, int d_aac)
+{
+	if (!hub || (dv == 0 && d_opus == 0 && d_aac == 0)) return;
+
+	g_mutex_lock(&hub->state_mutex);
+	if (dv != 0) {
+		int next = hub->tracks[HUB_TRACK_VIDEO].active_subs + dv;
+		if (next < 0) next = 0;
+		int prev = hub->tracks[HUB_TRACK_VIDEO].active_subs;
+		hub->tracks[HUB_TRACK_VIDEO].active_subs = next;
+		g_atomic_int_set(&hub->active_destinations, next);
+		hub_state_ctrl_on_active_changed(&hub->tracks[HUB_TRACK_VIDEO].ctrl, next);
+		if (prev == 0 && next > 0 && !g_atomic_int_get(&hub->destroying)) {
+			g_atomic_int_set(&hub->pipeline_failed, 0);
+			g_atomic_int_set(&hub->master_waiting_for_idr, 1);
+			hub->idr_wait_start_ns = hub_now_ns();
+			g_mutex_lock(&hub->pts_mutex);
+			hub->has_first_pts = false;
+			g_atomic_int_set(&hub->has_first_pts_atomic, 0);
+			g_atomic_int_set(&hub->need_startup_keyframe, 1);
+			hub->first_obs_pts = 0;
+			hub->gst_base_running_time = 0;
+			hub->last_pts = 0;
+			hub->has_last_video_out_pts = false;
+			hub->stream_epoch++;
+			hub->epoch_reset_gen++;
+			g_mutex_unlock(&hub->pts_mutex);
+		} else if (prev > 0 && next == 0) {
+			g_mutex_lock(&hub->pts_mutex);
+			hub->has_first_pts = false;
+			g_atomic_int_set(&hub->has_first_pts_atomic, 0);
+			g_atomic_int_set(&hub->need_startup_keyframe, 0);
+			g_mutex_unlock(&hub->pts_mutex);
+		}
+		master_wake_state_worker_locked(hub, HUB_TRACK_VIDEO);
+	}
+	if (d_opus != 0) {
+		int next = hub->tracks[HUB_TRACK_OPUS].active_subs + d_opus;
+		if (next < 0) next = 0;
+		hub->tracks[HUB_TRACK_OPUS].active_subs = next;
+		hub_state_ctrl_on_active_changed(&hub->tracks[HUB_TRACK_OPUS].ctrl, next);
+		master_wake_state_worker_locked(hub, HUB_TRACK_OPUS);
+	}
+	if (d_aac != 0) {
+		int next = hub->tracks[HUB_TRACK_AAC].active_subs + d_aac;
+		if (next < 0) next = 0;
+		hub->tracks[HUB_TRACK_AAC].active_subs = next;
+		hub_state_ctrl_on_active_changed(&hub->tracks[HUB_TRACK_AAC].ctrl, next);
+		master_wake_state_worker_locked(hub, HUB_TRACK_AAC);
+	}
+	g_mutex_unlock(&hub->state_mutex);
+}
+
+gst_hub_subscriber_t *gst_master_pipeline_attach_subscriber(
+	gst_master_pipeline_t *hub,
+	const char *name,
+	GstElement *video_appsrc,
+	GstElement *audio_appsrc,
+	hub_pts_mode_t pts_mode,
+	hub_sub_audio_mode_t audio_mode,
+	bool start_active,
+	gst_hub_sub_error_cb error_cb,
+	gpointer error_user_data,
+	GDestroyNotify error_destroy)
+{
+	if (!hub || g_atomic_int_get(&hub->destroying)) {
+		if (error_destroy && error_user_data)
+			error_destroy(error_user_data);
+		return NULL;
+	}
+
+	gst_hub_subscriber_t *sub = g_new0(gst_hub_subscriber_t, 1);
+	g_atomic_int_set(&sub->refcount, 1); /* caller ref */
+	sub->hub = hub;
+	sub->name = g_strdup(name ? name : "sub");
+	g_mutex_init(&sub->lock);
+	g_cond_init(&sub->drain_cond);
+	sub->pts_mode = pts_mode;
+	sub->audio_mode = audio_appsrc ? audio_mode : HUB_SUB_AUDIO_NONE;
+	sub->wants_video = (video_appsrc != NULL);
+	sub->video_appsrc = video_appsrc ? gst_object_ref(video_appsrc) : NULL;
+	sub->audio_appsrc = audio_appsrc ? gst_object_ref(audio_appsrc) : NULL;
+	hub_recov_init(&sub->recov, 1);
+	hub_push_budget_init(&sub->push_budget);
+	hub_latency_stats_init(&sub->push_latency);
+	sub->error_cb = error_cb;
+	sub->error_user_data = error_user_data;
+	sub->error_user_data_destroy = error_destroy;
+
+	if (sub->video_appsrc) {
+		GstPad *src_pad = gst_element_get_static_pad(sub->video_appsrc, "src");
+		if (src_pad) {
+			sub->video_probe_id = gst_pad_add_probe(
+				src_pad,
+				GST_PAD_PROBE_TYPE_BUFFER,
+				sub_video_src_pad_probe,
+				gst_hub_subscriber_ref(sub),
+				(GDestroyNotify)gst_hub_subscriber_unref);
+			gst_object_unref(src_pad);
+		}
+	}
+
+	if (sub->audio_mode != HUB_SUB_AUDIO_NONE)
+		hub_ensure_obs_audio_connected(hub);
+
+	g_mutex_lock(&hub->sub_mutex);
+	sub->active = start_active;
+	if (!hub->subscribers)
+		hub->subscribers = g_ptr_array_new();
+	g_ptr_array_add(hub->subscribers, gst_hub_subscriber_ref(sub)); /* list ref */
+	g_mutex_unlock(&hub->sub_mutex);
+
+	if (start_active) {
+		/* Strict lock hierarchy: call hub_update_track_counts OUTSIDE sub_mutex */
+		hub_update_track_counts(
+			hub,
+			sub->wants_video ? 1 : 0,
+			(sub->audio_mode == HUB_SUB_AUDIO_OPUS) ? 1 : 0,
+			(sub->audio_mode == HUB_SUB_AUDIO_AAC) ? 1 : 0);
+		if (sub->wants_video)
+			gst_master_pipeline_request_keyframe(hub);
+	}
+
+	return sub;
+}
+
+void gst_master_pipeline_set_subscriber_active(gst_master_pipeline_t *hub, gst_hub_subscriber_t *sub, bool active)
+{
+	if (!hub || !sub) return;
+
+	bool changed = false;
+	bool wants_video = false;
+	hub_sub_audio_mode_t amode = HUB_SUB_AUDIO_NONE;
+	g_mutex_lock(&hub->sub_mutex);
+	if (!sub->detaching && !sub->quarantined && sub->active != active) {
+		sub->active = active;
+		changed = true;
+		wants_video = sub->wants_video;
+		amode = sub->audio_mode;
+	}
+	g_mutex_unlock(&hub->sub_mutex);
+
+	if (changed) {
+		int s = active ? 1 : -1;
+		hub_update_track_counts(
+			hub,
+			wants_video ? s : 0,
+			(amode == HUB_SUB_AUDIO_OPUS) ? s : 0,
+			(amode == HUB_SUB_AUDIO_AAC) ? s : 0);
+		g_mutex_lock(&sub->lock);
+		hub_recov_invalidate(&sub->recov);
+		sub->has_video_base = false;
+		sub->has_audio_base = false;
+		g_mutex_unlock(&sub->lock);
+		if (active && wants_video)
+			gst_master_pipeline_request_keyframe(hub);
+	}
+}
+
+void gst_master_pipeline_detach_subscriber(gst_master_pipeline_t *hub, gst_hub_subscriber_t *sub)
+{
+	if (!sub) return;
+	if (!hub) {
+		gst_hub_subscriber_unref(sub);
+		return;
+	}
+
+	bool removed = false;
+	bool was_active = false;
+	bool wants_video = false;
+	hub_sub_audio_mode_t amode = HUB_SUB_AUDIO_NONE;
+
+	g_mutex_lock(&hub->sub_mutex);
+	if (!sub->detaching) {
+		sub->detaching = true;
+		was_active = sub->active;
+		wants_video = sub->wants_video;
+		amode = sub->audio_mode;
+		sub->active = false;
+		if (hub->subscribers) {
+			for (guint i = 0; i < hub->subscribers->len; i++) {
+				if (g_ptr_array_index(hub->subscribers, i) == sub) {
+					g_ptr_array_remove_index(hub->subscribers, i);
+					removed = true;
+					break;
+				}
+			}
+		}
+	}
+	/* Step 4: Wait until zero in-flight pushes from dispatcher */
+	while (sub->in_flight > 0)
+		g_cond_wait(&sub->drain_cond, &hub->sub_mutex);
+	g_mutex_unlock(&hub->sub_mutex);
+
+	if (was_active) {
+		hub_update_track_counts(
+			hub,
+			wants_video ? -1 : 0,
+			(amode == HUB_SUB_AUDIO_OPUS) ? -1 : 0,
+			(amode == HUB_SUB_AUDIO_AAC) ? -1 : 0);
+	}
+
+	/* Remove src-pad probe safely */
+	g_mutex_lock(&sub->lock);
+	gulong pid = sub->video_probe_id;
+	sub->video_probe_id = 0;
+	hub_recov_bump_branch_gen(&sub->recov);
+	GstElement *vsrc = sub->video_appsrc;
+	sub->video_appsrc = NULL;
+	GstElement *asrc = sub->audio_appsrc;
+	sub->audio_appsrc = NULL;
+	g_mutex_unlock(&sub->lock);
+
+	if (vsrc) {
+		if (pid) {
+			GstPad *src_pad = gst_element_get_static_pad(vsrc, "src");
+			if (src_pad) {
+				gst_pad_remove_probe(src_pad, pid);
+				gst_object_unref(src_pad);
+			}
+		}
+		gst_object_unref(vsrc);
+	}
+	if (asrc)
+		gst_object_unref(asrc);
+
+	if (removed)
+		gst_hub_subscriber_unref(sub); /* drop list ref */
+	gst_hub_subscriber_unref(sub);     /* drop caller ref */
+}
+
+/* Metadata validity policy (§3.2.F): copy allowlisted offset-independent metas to composed recovery buffer */
+static void copy_allowlisted_metas_for_recovery(GstBuffer *src, GstBuffer *dst)
+{
+	if (!src || !dst) return;
+	gpointer state = NULL;
+	GstMeta *meta;
+	GType ref_ts_api = gst_reference_timestamp_meta_api_get_type();
+	while ((meta = gst_buffer_iterate_meta(src, &state)) != NULL) {
+		if (meta->info && meta->info->api == ref_ts_api) {
+			GstReferenceTimestampMeta *rtm = (GstReferenceTimestampMeta *)meta;
+			gst_buffer_add_reference_timestamp_meta(dst, rtm->reference, rtm->timestamp, rtm->duration);
+		}
+	}
+}
+
+static bool buffer_has_no_share_memory(GstBuffer *buf)
+{
+	guint n = gst_buffer_n_memory(buf);
+	for (guint i = 0; i < n; i++) {
+		GstMemory *mem = gst_buffer_peek_memory(buf, i);
+		if (mem && GST_MEMORY_FLAG_IS_SET(mem, GST_MEMORY_FLAG_NO_SHARE))
+			return true;
+	}
+	return false;
+}
+
+static GstBuffer *copy_passthrough_buffer(gst_master_pipeline_t *hub, GstBuffer *orig)
+{
+	if (!orig) return NULL;
+	if (buffer_has_no_share_memory(orig)) {
+		hub->deep_copy_fallback_count++;
+		return gst_buffer_copy_deep(orig);
+	}
+	return gst_buffer_copy_region(
+		orig,
+		GST_BUFFER_COPY_FLAGS | GST_BUFFER_COPY_TIMESTAMPS | GST_BUFFER_COPY_MEMORY | GST_BUFFER_COPY_META,
+		0, -1);
+}
+
+typedef struct {
+	gst_hub_subscriber_t *sub;
+	char                 *msg;
+	bool                  fatal;
+} hub_sub_err_closure_t;
+
+static gboolean invoke_sub_error_idle(gpointer data)
+{
+	hub_sub_err_closure_t *c = (hub_sub_err_closure_t *)data;
+	if (c && c->sub && c->sub->error_cb)
+		c->sub->error_cb(c->sub, c->msg ? c->msg : "push error", c->fatal, c->sub->error_user_data);
+	return G_SOURCE_REMOVE;
+}
+
+static void free_sub_err_closure(gpointer data)
+{
+	hub_sub_err_closure_t *c = (hub_sub_err_closure_t *)data;
+	if (!c) return;
+	if (c->sub) gst_hub_subscriber_unref(c->sub);
+	g_free(c->msg);
+	g_free(c);
+}
+
+static void hub_quarantine_subscriber(gst_master_pipeline_t *hub, gst_hub_subscriber_t *sub,
+                                      const char *reason, bool fatal_not_linked)
+{
+	bool dec_active = false;
+	bool wants_video = false;
+	hub_sub_audio_mode_t amode = HUB_SUB_AUDIO_NONE;
+	g_mutex_lock(&hub->sub_mutex);
+	if (!sub->quarantined) {
+		sub->quarantined = true;
+		if (sub->active) {
+			sub->active = false;
+			dec_active = true;
+			wants_video = sub->wants_video;
+			amode = sub->audio_mode;
+		}
+	}
+	g_mutex_unlock(&hub->sub_mutex);
+
+	if (dec_active) {
+		hub_update_track_counts(
+			hub,
+			wants_video ? -1 : 0,
+			(amode == HUB_SUB_AUDIO_OPUS) ? -1 : 0,
+			(amode == HUB_SUB_AUDIO_AAC) ? -1 : 0);
+	}
+
+	blog(LOG_WARNING, "[obs-gstreamer-master] Quarantined subscriber '%s': %s",
+		sub->name ? sub->name : "sub", reason ? reason : "error");
+
+	if (hub->hub_main_ctx && sub->error_cb) {
+		hub_sub_err_closure_t *c = g_new0(hub_sub_err_closure_t, 1);
+		c->sub = gst_hub_subscriber_ref(sub);
+		c->msg = g_strdup(reason ? reason : "push error");
+		c->fatal = fatal_not_linked;
+		g_main_context_invoke_full(hub->hub_main_ctx, G_PRIORITY_DEFAULT,
+			invoke_sub_error_idle, c, free_sub_err_closure);
+	}
+}
+
+static void dispatch_video_sample(gst_master_pipeline_t *hub, GstSample *sample, bool had_drop)
+{
+	GstBuffer *orig = gst_sample_get_buffer(sample);
+	GstCaps *caps = gst_sample_get_caps(sample);
+	if (!orig) return;
+
+	uint64_t now = hub_now_ns();
+	GstClockTime pts = GST_BUFFER_PTS(orig);
+	GstClockTime dts = GST_BUFFER_DTS(orig);
+	GstClockTime dur = GST_BUFFER_DURATION(orig);
+	bool is_delta = GST_BUFFER_FLAG_IS_SET(orig, GST_BUFFER_FLAG_DELTA_UNIT);
+	bool is_discont = GST_BUFFER_FLAG_IS_SET(orig, GST_BUFFER_FLAG_DISCONT);
+
+	/* CFR-only PTS gap check */
+	bool pts_gap = false;
+	g_mutex_lock(&hub->pts_mutex);
+	if (!hub->is_vfr && hub->has_last_video_out_pts && GST_CLOCK_TIME_IS_VALID(pts) &&
+	    hub->cached_frame_duration > 0 && pts > hub->last_video_out_pts &&
+	    (pts - hub->last_video_out_pts) > (2 * hub->cached_frame_duration)) {
+		pts_gap = true;
+	}
+	if (GST_CLOCK_TIME_IS_VALID(pts)) {
+		hub->last_video_out_pts = pts;
+		hub->has_last_video_out_pts = true;
+	}
+	g_mutex_unlock(&hub->pts_mutex);
+
+	if (had_drop || is_discont || pts_gap) {
+		if (g_atomic_int_compare_and_exchange(&hub->master_waiting_for_idr, 0, 1))
+			hub->idr_wait_start_ns = now;
+		gst_master_pipeline_request_keyframe(hub);
+	}
+
+	/* Run canonical Annex-B scanner & recovery-AU builder */
+	uint8_t *recov_bytes = NULL;
+	size_t recov_size = 0;
+	hub_au_result_t au_res = HUB_AU_FORWARD_DELTA;
+	GstMapInfo map;
+	if (gst_buffer_map(orig, &map, GST_MAP_READ)) {
+		size_t cap = map.size + (HUB_PS_MAX_BYTES * 3) + 64;
+		recov_bytes = g_malloc(cap);
+		const char *reject_reason = NULL;
+		hub_video_codec_t codec = hub->is_h265 ? HUB_CODEC_H265 : HUB_CODEC_H264;
+		au_res = hub_build_canonical_recovery_au(
+			&hub->ps_cache, codec, map.data, map.size, is_delta,
+			recov_bytes, cap, &recov_size, &reject_reason);
+		gst_buffer_unmap(orig, &map);
+		if (au_res == HUB_AU_REJECTED) {
+			blog(LOG_WARNING, "[obs-gstreamer-master] Rejected candidate recovery AU: %s",
+				reject_reason ? reject_reason : "unknown");
+		}
+	}
+
+	if (g_atomic_int_get(&hub->master_waiting_for_idr)) {
+		if (au_res != HUB_AU_RECOVERY_OK) {
+			g_free(recov_bytes);
+			return;
+		}
+		g_atomic_int_set(&hub->master_waiting_for_idr, 0);
+		hub->idr_recovery_count++;
+		if (hub->idr_wait_start_ns > 0 && now > hub->idr_wait_start_ns)
+			hub->total_idr_wait_ms += (now - hub->idr_wait_start_ns) / 1000000ULL;
+		hub->idr_wait_start_ns = 0;
+	}
+
+	/* Snapshot active video subscribers */
+	GPtrArray *subs = g_ptr_array_new();
+	g_mutex_lock(&hub->sub_mutex);
+	if (hub->subscribers) {
+		for (guint i = 0; i < hub->subscribers->len; i++) {
+			gst_hub_subscriber_t *s = g_ptr_array_index(hub->subscribers, i);
+			if (s && s->active && !s->detaching && !s->quarantined && s->wants_video) {
+				s->in_flight++;
+				g_ptr_array_add(subs, gst_hub_subscriber_ref(s));
+			}
+		}
+	}
+	g_mutex_unlock(&hub->sub_mutex);
+
+	for (guint i = 0; i < subs->len; i++) {
+		gst_hub_subscriber_t *sub = g_ptr_array_index(subs, i);
+
+		g_mutex_lock(&sub->lock);
+		GstElement *vsrc = sub->video_appsrc ? gst_object_ref(sub->video_appsrc) : NULL;
+		hub_recov_state_t rstate = sub->recov.state;
+		/* Check 1s watchdog on pending accepted recovery IDR */
+		if (hub_recov_check_watchdog(&sub->recov, now, HUB_RECOV_WATCHDOG_NS)) {
+			rstate = HUB_RECOV_WAIT_IDR;
+			gst_master_pipeline_request_keyframe(hub);
+		}
+		uint64_t bgen = sub->recov.branch_gen;
+		hub_pts_mode_t pmode = sub->pts_mode;
+		bool has_base = sub->has_video_base;
+		uint64_t base_pts = sub->video_base_pts;
+		g_mutex_unlock(&sub->lock);
+
+		if (!vsrc)
+			goto finish_sub;
+
+		/* Dependent P-frames never forwarded while not STREAMING */
+		bool sending_recovery = false;
+		if (rstate != HUB_RECOV_STREAMING) {
+			if (au_res != HUB_AU_RECOVERY_OK) {
+				gst_object_unref(vsrc);
+				goto finish_sub;
+			}
+			sending_recovery = true;
+		} else if (had_drop) {
+			g_mutex_lock(&sub->lock);
+			hub_recov_invalidate(&sub->recov);
+			g_mutex_unlock(&sub->lock);
+			if (au_res != HUB_AU_RECOVERY_OK) {
+				gst_object_unref(vsrc);
+				goto finish_sub;
+			}
+			sending_recovery = true;
+		}
+
+		/* Advisory early-skip level pre-check */
+		if (!sending_recovery && gst_app_src_get_current_level_buffers(GST_APP_SRC(vsrc)) >= 4) {
+			g_mutex_lock(&sub->lock);
+			sub->drop_count++;
+			hub_recov_invalidate(&sub->recov);
+			g_mutex_unlock(&sub->lock);
+			gst_master_pipeline_request_keyframe(hub);
+			gst_object_unref(vsrc);
+			goto finish_sub;
+		}
+
+		GstBuffer *out = NULL;
+		uint64_t tok = 0;
+		if (sending_recovery) {
+			out = gst_buffer_new_allocate(NULL, recov_size, NULL);
+			if (out) {
+				gst_buffer_fill(out, 0, recov_bytes, recov_size);
+				GST_BUFFER_PTS(out) = pts;
+				GST_BUFFER_DTS(out) = dts;
+				GST_BUFFER_DURATION(out) = dur;
+				GST_BUFFER_FLAGS(out) = GST_BUFFER_FLAGS(orig) | GST_BUFFER_FLAG_DISCONT;
+				GST_BUFFER_OFFSET(out) = GST_BUFFER_OFFSET_NONE;
+				GST_BUFFER_OFFSET_END(out) = GST_BUFFER_OFFSET_NONE;
+				copy_allowlisted_metas_for_recovery(orig, out);
+				g_mutex_lock(&sub->lock);
+				tok = hub_recov_begin_attempt(&sub->recov, now);
+				bgen = sub->recov.branch_gen;
+				g_mutex_unlock(&sub->lock);
+				gst_buffer_add_hub_recovery_meta(out, bgen, tok);
+			}
+		} else {
+			out = copy_passthrough_buffer(hub, orig);
+		}
+
+		if (!out) {
+			gst_object_unref(vsrc);
+			goto finish_sub;
+		}
+
+		if (pmode == HUB_PTS_REBASE_ZERO && GST_CLOCK_TIME_IS_VALID(pts)) {
+			if (!has_base) {
+				base_pts = pts;
+				g_mutex_lock(&sub->lock);
+				sub->has_video_base = true;
+				sub->video_base_pts = base_pts;
+				g_mutex_unlock(&sub->lock);
+			}
+			GST_BUFFER_PTS(out) = (pts >= base_pts) ? (pts - base_pts) : 0;
+			if (GST_CLOCK_TIME_IS_VALID(dts))
+				GST_BUFFER_DTS(out) = (dts >= base_pts) ? (dts - base_pts) : 0;
+		}
+
+		if (caps)
+			gst_app_src_set_caps(GST_APP_SRC(vsrc), caps);
+
+		uint64_t push_t0 = hub_now_ns();
+		GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(vsrc), out);
+		uint64_t push_dur = hub_now_ns() - push_t0;
+		gst_object_unref(vsrc);
+
+		bool quarantine = false;
+		g_mutex_lock(&sub->lock);
+		hub_latency_stats_record(&sub->push_latency, push_dur);
+		sub->push_count++;
+		if (sending_recovery) {
+			hub_recov_on_push_result(&sub->recov, bgen, tok, flow == GST_FLOW_OK);
+		}
+		if (flow == GST_FLOW_OK) {
+			quarantine = hub_push_budget_record(&sub->push_budget, push_dur, now);
+		}
+		g_mutex_unlock(&sub->lock);
+
+		/* Flow-return table (§3.2.G) */
+		if (flow == GST_FLOW_FLUSHING || flow == GST_FLOW_EOS) {
+			bool dec_active = false;
+			bool wants_video = false;
+			hub_sub_audio_mode_t amode = HUB_SUB_AUDIO_NONE;
+			g_mutex_lock(&sub->lock);
+			hub_recov_invalidate(&sub->recov);
+			g_mutex_unlock(&sub->lock);
+			g_mutex_lock(&hub->sub_mutex);
+			if (sub->active) {
+				sub->active = false;
+				dec_active = true;
+				wants_video = sub->wants_video;
+				amode = sub->audio_mode;
+			}
+			g_mutex_unlock(&hub->sub_mutex);
+			if (dec_active) {
+				hub_update_track_counts(
+					hub,
+					wants_video ? -1 : 0,
+					(amode == HUB_SUB_AUDIO_OPUS) ? -1 : 0,
+					(amode == HUB_SUB_AUDIO_AAC) ? -1 : 0);
+			}
+		} else if (flow == GST_FLOW_NOT_LINKED) {
+			hub_quarantine_subscriber(hub, sub, "GST_FLOW_NOT_LINKED", true);
+		} else if (flow < 0) {
+			hub_quarantine_subscriber(hub, sub, gst_flow_get_name(flow), false);
+		} else if (quarantine) {
+			hub_quarantine_subscriber(hub, sub, "push budget exceeded (>500us)", false);
+		}
+
+finish_sub:
+		g_mutex_lock(&hub->sub_mutex);
+		if (sub->in_flight > 0)
+			sub->in_flight--;
+		if (sub->in_flight == 0)
+			g_cond_broadcast(&sub->drain_cond);
+		g_mutex_unlock(&hub->sub_mutex);
+		gst_hub_subscriber_unref(sub);
+	}
+
+	g_ptr_array_free(subs, TRUE);
+	g_free(recov_bytes);
+}
+
+static void dispatch_audio_sample(gst_master_pipeline_t *hub, hub_track_t track, GstSample *sample, bool had_drop)
+{
+	GstBuffer *orig = gst_sample_get_buffer(sample);
+	GstCaps *caps = gst_sample_get_caps(sample);
+	if (!orig) return;
+
+	hub_sub_audio_mode_t want = (track == HUB_TRACK_OPUS) ? HUB_SUB_AUDIO_OPUS : HUB_SUB_AUDIO_AAC;
+	GstClockTime pts = GST_BUFFER_PTS(orig);
+	GstClockTime dur = GST_BUFFER_DURATION(orig);
+
+	GPtrArray *subs = g_ptr_array_new();
+	g_mutex_lock(&hub->sub_mutex);
+	if (hub->subscribers) {
+		for (guint i = 0; i < hub->subscribers->len; i++) {
+			gst_hub_subscriber_t *s = g_ptr_array_index(hub->subscribers, i);
+			if (s && s->active && !s->detaching && !s->quarantined && s->audio_mode == want) {
+				s->in_flight++;
+				g_ptr_array_add(subs, gst_hub_subscriber_ref(s));
+			}
+		}
+	}
+	g_mutex_unlock(&hub->sub_mutex);
+
+	for (guint i = 0; i < subs->len; i++) {
+		gst_hub_subscriber_t *sub = g_ptr_array_index(subs, i);
+		g_mutex_lock(&sub->lock);
+		GstElement *asrc = sub->audio_appsrc ? gst_object_ref(sub->audio_appsrc) : NULL;
+		hub_pts_mode_t pmode = sub->pts_mode;
+		bool has_vbase = sub->has_video_base;
+		uint64_t vbase = sub->video_base_pts;
+		g_mutex_unlock(&sub->lock);
+
+		if (!asrc) goto finish_asub;
+
+		/* Encoded branch audio anchor: drop ending <= base_pts or overlapping */
+		if (pmode == HUB_PTS_REBASE_ZERO && has_vbase && GST_CLOCK_TIME_IS_VALID(pts)) {
+			uint64_t end_pts = GST_CLOCK_TIME_IS_VALID(dur) ? (pts + dur) : pts;
+			if (end_pts <= vbase || pts < vbase) {
+				gst_object_unref(asrc);
+				goto finish_asub;
+			}
+		}
+
+		GstBuffer *out = copy_passthrough_buffer(hub, orig);
+		if (!out) {
+			gst_object_unref(asrc);
+			goto finish_asub;
+		}
+		if (had_drop)
+			GST_BUFFER_FLAG_SET(out, GST_BUFFER_FLAG_DISCONT);
+
+		if (pmode == HUB_PTS_REBASE_ZERO && has_vbase && GST_CLOCK_TIME_IS_VALID(pts)) {
+			uint64_t rel = (pts >= vbase) ? (pts - vbase) : 0;
+			GST_BUFFER_PTS(out) = rel;
+			GST_BUFFER_DTS(out) = rel;
+		}
+
+		if (caps)
+			gst_app_src_set_caps(GST_APP_SRC(asrc), caps);
+
+		GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(asrc), out);
+		gst_object_unref(asrc);
+
+		if (flow == GST_FLOW_NOT_LINKED)
+			hub_quarantine_subscriber(hub, sub, "audio GST_FLOW_NOT_LINKED", true);
+		else if (flow < 0 && flow != GST_FLOW_FLUSHING && flow != GST_FLOW_EOS)
+			hub_quarantine_subscriber(hub, sub, gst_flow_get_name(flow), false);
+
+finish_asub:
+		g_mutex_lock(&hub->sub_mutex);
+		if (sub->in_flight > 0)
+			sub->in_flight--;
+		if (sub->in_flight == 0)
+			g_cond_broadcast(&sub->drain_cond);
+		g_mutex_unlock(&hub->sub_mutex);
+		gst_hub_subscriber_unref(sub);
+	}
+	g_ptr_array_free(subs, TRUE);
+}
+
+static gpointer hub_dispatcher_thread(gpointer data)
+{
+	gst_master_pipeline_t *hub = (gst_master_pipeline_t *)data;
+	while (true) {
+		g_mutex_lock(&hub->dispatch_mutex);
+		while (!hub->dispatch_wake_pending && !hub->dispatch_stop && hub_spsc_queues_all_empty_locked(hub)) {
+			g_cond_wait(&hub->dispatch_cond, &hub->dispatch_mutex);
+		}
+		if (hub->dispatch_stop) {
+			g_mutex_unlock(&hub->dispatch_mutex);
+			break;
+		}
+		hub->dispatch_wake_pending = false;
+		g_mutex_unlock(&hub->dispatch_mutex);
+
+		/* Bounded fair round-robin pass across Video, Opus, AAC */
+		hub_track_t order[HUB_TRACK_COUNT];
+		int quotas[HUB_TRACK_COUNT];
+		hub_rr_sched_order(&hub->rr_sched, order, quotas);
+
+		uint64_t pass_t0 = hub_now_ns();
+		bool did_work = false;
+		for (int i = 0; i < HUB_TRACK_COUNT; i++) {
+			hub_track_t t = order[i];
+			hub_spsc_queue_t *q = &hub->tracks[t].queue;
+			if (!q->slots) continue;
+
+			for (int k = 0; k < quotas[i]; k++) {
+				size_t idx = 0;
+				bool had_drop = false;
+				GstSample *sample = NULL;
+				uint64_t enq_ts = 0;
+
+				g_mutex_lock(&q->lock);
+				if (hub_ring_ctrl_pop(&q->ctrl, &idx, &had_drop)) {
+					sample = q->slots[idx].sample;
+					enq_ts = q->slots[idx].enqueue_ts_ns;
+					q->slots[idx].sample = NULL;
+				}
+				g_mutex_unlock(&q->lock);
+
+				if (!sample)
+					break;
+				did_work = true;
+
+				uint64_t now = hub_now_ns();
+				if (enq_ts > 0 && now >= enq_ts) {
+					g_mutex_lock(&q->lock);
+					hub_latency_stats_record(&q->residence_stats, now - enq_ts);
+					g_mutex_unlock(&q->lock);
+				}
+
+				if (t == HUB_TRACK_VIDEO)
+					dispatch_video_sample(hub, sample, had_drop);
+				else
+					dispatch_audio_sample(hub, t, sample, had_drop);
+
+				gst_sample_unref(sample);
+			}
+		}
+
+		if (did_work) {
+			uint64_t pass_dur = hub_now_ns() - pass_t0;
+			g_mutex_lock(&hub->dispatch_mutex);
+			hub_latency_stats_record(&hub->dispatch_latency, pass_dur);
+			g_mutex_unlock(&hub->dispatch_mutex);
+		}
+	}
+	return NULL;
+}
+
+/* --- Telemetry Snapshot (v4.4 §3.7) --- */
+
+void gst_master_pipeline_get_telemetry(gst_master_pipeline_t *hub, gst_master_telemetry_t *out)
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	if (!hub) return;
+
+	g_snprintf(out->video_codec, sizeof(out->video_codec), "%s", hub->video_codec ? hub->video_codec : "h264");
+	g_snprintf(out->video_encoder, sizeof(out->video_encoder), "%s", hub->selected_encoder ? hub->selected_encoder : "unknown");
+
+	g_mutex_lock(&hub->state_mutex);
+	out->active_video_subs = hub->tracks[HUB_TRACK_VIDEO].active_subs;
+	out->active_opus_subs = hub->tracks[HUB_TRACK_OPUS].active_subs;
+	out->active_aac_subs = hub->tracks[HUB_TRACK_AAC].active_subs;
+	out->master_video_active = (out->active_video_subs > 0 && !hub->tracks[HUB_TRACK_VIDEO].ctrl.pipeline_failed);
+	out->master_opus_active = (out->active_opus_subs > 0 && !hub->tracks[HUB_TRACK_OPUS].ctrl.pipeline_failed);
+	out->master_aac_active = (out->active_aac_subs > 0 && !hub->tracks[HUB_TRACK_AAC].ctrl.pipeline_failed);
+	g_snprintf(out->aac_encoder, sizeof(out->aac_encoder), "%s",
+		hub->tracks[HUB_TRACK_AAC].selected_encoder ? hub->tracks[HUB_TRACK_AAC].selected_encoder : "");
+	for (int t = 0; t < HUB_TRACK_COUNT; t++)
+		out->appsink_dropped_delta[t] = hub->tracks[t].appsink_dropped_delta;
+	g_mutex_unlock(&hub->state_mutex);
+
+	for (int t = 0; t < HUB_TRACK_COUNT; t++) {
+		hub_spsc_queue_t *q = &hub->tracks[t].queue;
+		if (!q->slots) continue;
+		g_mutex_lock(&q->lock);
+		out->queue_depth[t] = q->ctrl.len;
+		out->queue_peak[t] = q->ctrl.peak_len;
+		out->queue_drops[t] = q->ctrl.drop_count;
+		hub_latency_stats_snapshot(&q->residence_stats, &out->residence[t]);
+		g_mutex_unlock(&q->lock);
+	}
+
+	g_mutex_lock(&hub->dispatch_mutex);
+	hub_latency_stats_snapshot(&hub->enqueue_latency, &out->enqueue_latency);
+	hub_latency_stats_snapshot(&hub->dispatch_latency, &out->dispatch_latency);
+	g_mutex_unlock(&hub->dispatch_mutex);
+
+	g_mutex_lock(&hub->pts_mutex);
+	for (int a = 0; a < HUB_AUDIO_COUNT; a++) {
+		out->master_audio_drop_count[a] = hub->audio_pts[a].drop_count;
+		out->dropped_audio_duration_ns[a] = hub->audio_pts[a].dropped_duration_ns;
+	}
+	out->audio_domain_checked = hub->audio_domain_checked;
+	out->audio_domain_offset_ns = (uint64_t)(hub->audio_domain_offset_ns >= 0
+		? hub->audio_domain_offset_ns : -hub->audio_domain_offset_ns);
+	g_mutex_unlock(&hub->pts_mutex);
+
+	out->deep_copy_fallback_count = hub->deep_copy_fallback_count;
+	out->idr_recovery_count = hub->idr_recovery_count;
+	out->time_waiting_for_idr_ms = hub->total_idr_wait_ms;
+	out->ps_validation_reject_count = hub->ps_cache.ps_validation_reject_count;
+
+	g_mutex_lock(&hub->teardown_mutex);
+	out->retained_bundles = hub->td_budget.retained_bundles;
+	out->worker_slots_occupied = hub->td_budget.worker_slots_occupied;
+	out->hung_worker_count = hub->td_budget.hung_worker_count;
+	out->teardown_stuck_count = hub->td_budget.stuck_reaper_count;
+	out->teardown_overflow_count = hub->td_budget.overflow_count;
+	out->max_teardown_ms = hub->max_teardown_ms;
+	g_mutex_unlock(&hub->teardown_mutex);
+}
+
+static void hub_start_v44_runtime(gst_master_pipeline_t *hub)
+{
+	hub_ps_cache_init(&hub->ps_cache, 1);
+	hub_rr_sched_init(&hub->rr_sched);
+	hub_latency_stats_init(&hub->enqueue_latency);
+	hub_latency_stats_init(&hub->dispatch_latency);
+	hub_td_budget_init(&hub->td_budget);
+
+	hub->audio_pts[HUB_AUDIO_OPUS] = (hub_audio_pts_state_t){0};
+	hub->audio_pts[HUB_AUDIO_AAC] = (hub_audio_pts_state_t){0};
+
+	for (int t = 0; t < HUB_TRACK_COUNT; t++) {
+		hub->tracks[t].track = (hub_track_t)t;
+		hub_state_ctrl_init(&hub->tracks[t].ctrl);
+		hub->tracks[t].pipe_gen = 1;
+		hub->tracks[t].encoder_gen = 1;
+		size_t cap = (t == HUB_TRACK_VIDEO) ? HUB_VIDEO_QUEUE_CAP
+			: (t == HUB_TRACK_OPUS) ? HUB_OPUS_QUEUE_CAP : HUB_AAC_QUEUE_CAP;
+		hub_spsc_queue_init(&hub->tracks[t].queue, cap);
+	}
+
+	g_cond_init(&hub->state_cond);
+	g_mutex_init(&hub->dispatch_mutex);
+	g_cond_init(&hub->dispatch_cond);
+	g_mutex_init(&hub->sub_mutex);
+	hub->subscribers = g_ptr_array_new();
+	g_mutex_init(&hub->teardown_mutex);
+	g_cond_init(&hub->teardown_cond);
+	hub->teardown_queue = g_queue_new();
+	hub->stuck_reaper_list = g_ptr_array_new();
+	hub->shutdown_overflow_list = g_ptr_array_new();
+
+	hub->hub_main_ctx = g_main_context_new();
+	hub->hub_main_loop = g_main_loop_new(hub->hub_main_ctx, FALSE);
+	hub->hub_main_thread = g_thread_new("hub-main-ctx", hub_main_loop_thread, hub);
+
+	if (hub->pipe && hub->appsink) {
+		attach_master_appsink_callbacks(hub, HUB_TRACK_VIDEO, hub->appsink);
+		hub->tracks[HUB_TRACK_VIDEO].pipe = hub->pipe;
+		hub->tracks[HUB_TRACK_VIDEO].appsrc = hub->appsrc;
+		hub->tracks[HUB_TRACK_VIDEO].appsink = hub->appsink;
+		attach_master_bus_watch(hub, HUB_TRACK_VIDEO, hub->pipe, hub->tracks[HUB_TRACK_VIDEO].pipe_gen);
+	}
+
+	hub->state_thread = g_thread_new("hub-state-worker", master_state_worker_thread, hub);
+	hub->dispatch_thread = g_thread_new("hub-dispatcher", hub_dispatcher_thread, hub);
+	for (int i = 0; i < HUB_MAX_TEARDOWN_WORKERS; i++) {
+		char tname[32];
+		g_snprintf(tname, sizeof(tname), "hub-teardown-%d", i);
+		hub->teardown_workers[i] = g_thread_new(tname, hub_teardown_worker_thread, hub);
+	}
 }
 
 gst_master_pipeline_t *gst_master_pipeline_create(const char *custom_master_pipe, const char *encoder_type, const char *video_codec, int bitrate_kbps, int keyint_sec, uint32_t width, uint32_t height, uint32_t fps_num, uint32_t fps_den, bool gpu_input, gst_master_state_cb state_cb, gpointer user_data)
@@ -3292,6 +5075,7 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 	hub->gpu_input = false;
 	hub->requested_raw_format = (raw_format != GST_VIDEO_FORMAT_UNKNOWN) ? raw_format : GST_VIDEO_FORMAT_RGBA;
 	hub->video_codec = bstrdup(video_codec ? video_codec : "h264");
+	hub->is_h265 = (g_strcmp0(hub->video_codec, "h265") == 0);
 
 	const char *chosen_enc = gst_master_pipeline_select_encoder(encoder_type, hub->video_codec, gpu_input);
 	hub->selected_encoder = bstrdup(chosen_enc);
@@ -3349,10 +5133,11 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 	if (hub->pipe)
 	{
 		hub->appsrc = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsrc");
+		hub->appsink = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsink");
 		hub->tee = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_tee");
 	}
 	if (custom_master_pipe && custom_master_pipe[0] &&
-	    hub->appsrc && hub->tee &&
+	    hub->appsrc && (hub->appsink || hub->tee) &&
 	    !validate_custom_master_appsrc(hub))
 	{
 		gst_master_pipeline_destroy(hub);
@@ -3361,13 +5146,13 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 
 	g_atomic_int_set(&hub->active_destinations, 0);
 	GstStateChangeReturn state_ret = GST_STATE_CHANGE_FAILURE;
-	if (hub->pipe && hub->appsrc && hub->tee)
+	if (hub->pipe && hub->appsrc && (hub->appsink || hub->tee))
 	{
 		state_ret = gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
 	}
 
 	/* If initial encoder failed to parse or failed state change, try codec-matched fallback encoders */
-	if ((!hub->pipe || !hub->appsrc || !hub->tee || state_ret == GST_STATE_CHANGE_FAILURE) &&
+	if ((!hub->pipe || !hub->appsrc || !(hub->appsink || hub->tee) || state_ret == GST_STATE_CHANGE_FAILURE) &&
 	    (!custom_master_pipe || !custom_master_pipe[0]))
 	{
 		static const char *const fallback_h264_encoders[] = {
@@ -3415,8 +5200,10 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 
 			if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_NULL);
 			if (hub->appsrc) gst_object_unref(hub->appsrc);
+			if (hub->appsink) gst_object_unref(hub->appsink);
 			if (hub->tee) gst_object_unref(hub->tee);
 			hub->appsrc = NULL;
+			hub->appsink = NULL;
 			hub->tee = NULL;
 			if (hub->pipe) gst_object_unref(hub->pipe);
 			hub->pipe = NULL;
@@ -3431,8 +5218,9 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 			if (!hub->pipe) continue;
 
 			hub->appsrc = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsrc");
+			hub->appsink = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsink");
 			hub->tee = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_tee");
-			if (!hub->appsrc || !hub->tee) continue;
+			if (!hub->appsrc || !(hub->appsink || hub->tee)) continue;
 
 			state_ret = gst_element_set_state(hub->pipe, GST_STATE_PAUSED);
 			if (state_ret != GST_STATE_CHANGE_FAILURE)
@@ -3491,8 +5279,10 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 		blog(LOG_WARNING, "[obs-gstreamer-master] GPU input pipeline failed to initialize; retrying with CPU texture readback");
 		if (hub->pipe) gst_element_set_state(hub->pipe, GST_STATE_NULL);
 		if (hub->appsrc) gst_object_unref(hub->appsrc);
+		if (hub->appsink) gst_object_unref(hub->appsink);
 		if (hub->tee) gst_object_unref(hub->tee);
 		hub->appsrc = NULL;
+		hub->appsink = NULL;
 		hub->tee = NULL;
 		if (hub->pipe) gst_object_unref(hub->pipe);
 		hub->pipe = NULL;
@@ -3549,10 +5339,11 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 			return NULL;
 		}
 		hub->appsrc = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsrc");
+		hub->appsink = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_appsink");
 		hub->tee = gst_bin_get_by_name(GST_BIN(hub->pipe), "hub_tee");
-		if (!hub->appsrc || !hub->tee)
+		if (!hub->appsrc || !(hub->appsink || hub->tee))
 		{
-			blog(LOG_ERROR, "[obs-gstreamer-master] Fallback pipeline missing hub_appsrc or hub_tee");
+			blog(LOG_ERROR, "[obs-gstreamer-master] Fallback pipeline missing hub_appsrc or hub_appsink");
 			gst_master_pipeline_destroy(hub);
 			return NULL;
 		}
@@ -3617,6 +5408,7 @@ gst_master_pipeline_t *gst_master_pipeline_create_with_format(const char *custom
 		hub->cpu_frame_cache = g_new0(gstreamer_video_frame_cache_t, 1);
 	}
 
+	hub_start_v44_runtime(hub);
 	if (state_cb) state_cb(false, user_data);
 
 	return hub;
@@ -3677,7 +5469,43 @@ void gst_master_pipeline_unref(gst_master_pipeline_t *hub)
 		g_ptr_array_free(hub->branches, TRUE);
 		hub->branches = NULL;
 	}
+	if (hub->subscribers)
+	{
+		g_ptr_array_free(hub->subscribers, TRUE);
+		hub->subscribers = NULL;
+	}
+	if (hub->teardown_queue)
+	{
+		g_queue_free(hub->teardown_queue);
+		hub->teardown_queue = NULL;
+	}
+	if (hub->stuck_reaper_list)
+	{
+		g_ptr_array_free(hub->stuck_reaper_list, TRUE);
+		hub->stuck_reaper_list = NULL;
+	}
+	if (hub->shutdown_overflow_list)
+	{
+		g_ptr_array_free(hub->shutdown_overflow_list, TRUE);
+		hub->shutdown_overflow_list = NULL;
+	}
+	if (hub->hub_main_loop)
+	{
+		g_main_loop_unref(hub->hub_main_loop);
+		hub->hub_main_loop = NULL;
+	}
+	if (hub->hub_main_ctx)
+	{
+		g_main_context_unref(hub->hub_main_ctx);
+		hub->hub_main_ctx = NULL;
+	}
 
+	g_cond_clear(&hub->teardown_cond);
+	g_mutex_clear(&hub->teardown_mutex);
+	g_mutex_clear(&hub->sub_mutex);
+	g_cond_clear(&hub->dispatch_cond);
+	g_mutex_clear(&hub->dispatch_mutex);
+	g_cond_clear(&hub->state_cond);
 	g_cond_clear(&hub->error_task_cond);
 	g_mutex_clear(&hub->error_task_mutex);
 	g_mutex_clear(&hub->branch_mutex);
@@ -3691,8 +5519,22 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 	if (!hub) return;
 
 	g_atomic_int_set(&hub->destroying, 1);
+	hub_disconnect_obs_audio(hub);
 
-	/* Detach any remaining output branches before tearing down hub->pipe */
+	/* Detach any remaining v4.4 subscribers */
+	while (hub->subscribers)
+	{
+		g_mutex_lock(&hub->sub_mutex);
+		gst_hub_subscriber_t *sub = (hub->subscribers->len > 0)
+			? gst_hub_subscriber_ref(g_ptr_array_index(hub->subscribers, 0))
+			: NULL;
+		g_mutex_unlock(&hub->sub_mutex);
+		if (!sub)
+			break;
+		gst_master_pipeline_detach_subscriber(hub, sub);
+	}
+
+	/* Detach any remaining legacy output branches before tearing down hub->pipe */
 	while (true)
 	{
 		g_mutex_lock(&hub->branch_mutex);
@@ -3706,6 +5548,108 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 		gst_master_branch_unref(branch);
 	}
 
+	/* Stop dispatcher thread */
+	if (hub->dispatch_thread)
+	{
+		g_mutex_lock(&hub->dispatch_mutex);
+		hub->dispatch_stop = true;
+		g_cond_broadcast(&hub->dispatch_cond);
+		g_mutex_unlock(&hub->dispatch_mutex);
+		g_thread_join(hub->dispatch_thread);
+		hub->dispatch_thread = NULL;
+	}
+
+	/* Stop single-owner state worker */
+	if (hub->state_thread)
+	{
+		g_mutex_lock(&hub->state_mutex);
+		hub->state_stop = true;
+		g_cond_broadcast(&hub->state_cond);
+		g_mutex_unlock(&hub->state_mutex);
+		g_thread_join(hub->state_thread);
+		hub->state_thread = NULL;
+	}
+
+	/* Bounded 3s shutdown wait for teardown worker pool (Table §3.3 Cases 1-5) */
+	g_mutex_lock(&hub->teardown_mutex);
+	hub->teardown_stop = true;
+	g_cond_broadcast(&hub->teardown_cond);
+	gint64 td_deadline = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+	while (hub->td_budget.retained_bundles > hub->td_budget.hung_worker_count + (int)hub->td_budget.stuck_reaper_count &&
+	       g_get_monotonic_time() < td_deadline)
+	{
+		g_cond_wait_until(&hub->teardown_cond, &hub->teardown_mutex, td_deadline);
+	}
+	int remaining_retained = hub->td_budget.retained_bundles;
+	int remaining_hung = hub->td_budget.hung_worker_count;
+	g_mutex_unlock(&hub->teardown_mutex);
+
+	if (remaining_retained > 0)
+	{
+		blog(LOG_ERROR, "[obs-gstreamer-master] Shutdown wait expired with retained_bundles=%d hung=%d stuck=%" G_GUINT64_FORMAT "; retaining hub until process exit (never force-unrefing live/blocked objects)",
+			remaining_retained, remaining_hung, hub->td_budget.stuck_reaper_count);
+		/* Pin ref so waking hung workers never touch freed hub memory */
+		gst_master_pipeline_ref(hub);
+	}
+	else
+	{
+		for (int i = 0; i < HUB_MAX_TEARDOWN_WORKERS; i++)
+		{
+			if (hub->teardown_workers[i])
+			{
+				g_thread_join(hub->teardown_workers[i]);
+				hub->teardown_workers[i] = NULL;
+			}
+		}
+	}
+
+	/* Clear borrowed video pointers before tearing down hub->pipe */
+	hub->tracks[HUB_TRACK_VIDEO].pipe = NULL;
+	hub->tracks[HUB_TRACK_VIDEO].appsrc = NULL;
+	hub->tracks[HUB_TRACK_VIDEO].appsink = NULL;
+
+	/* Remove bus watches and quit hub main context loop */
+	for (int t = 0; t < HUB_TRACK_COUNT; t++)
+	{
+		if (hub->tracks[t].bus_source)
+		{
+			g_source_destroy(hub->tracks[t].bus_source);
+			g_source_unref(hub->tracks[t].bus_source);
+			hub->tracks[t].bus_source = NULL;
+		}
+		hub_spsc_queue_clear_and_free(&hub->tracks[t].queue);
+		g_free(hub->tracks[t].selected_encoder);
+		hub->tracks[t].selected_encoder = NULL;
+	}
+
+	if (hub->hub_main_loop)
+		g_main_loop_quit(hub->hub_main_loop);
+	if (hub->hub_main_thread)
+	{
+		g_thread_join(hub->hub_main_thread);
+		hub->hub_main_thread = NULL;
+	}
+
+	/* Tear down on-demand audio master pipelines */
+	for (int t = HUB_TRACK_OPUS; t <= HUB_TRACK_AAC; t++)
+	{
+		GstElement *ap = hub->tracks[t].pipe;
+		hub->tracks[t].pipe = NULL;
+		if (hub->tracks[t].appsink) {
+			gst_app_sink_set_callbacks(GST_APP_SINK(hub->tracks[t].appsink), &(GstAppSinkCallbacks){0}, NULL, NULL);
+			gst_object_unref(hub->tracks[t].appsink);
+			hub->tracks[t].appsink = NULL;
+		}
+		if (hub->tracks[t].appsrc) {
+			gst_object_unref(hub->tracks[t].appsrc);
+			hub->tracks[t].appsrc = NULL;
+		}
+		if (ap) {
+			gst_element_set_state(ap, GST_STATE_NULL);
+			gst_object_unref(ap);
+		}
+	}
+
 	/* Wait for any in-flight async branch error handlers before destroying hub->pipe */
 	g_mutex_lock(&hub->error_task_mutex);
 	while (hub->pending_error_tasks > 0)
@@ -3717,11 +5661,17 @@ void gst_master_pipeline_destroy(gst_master_pipeline_t *hub)
 	hub->pipe = NULL;
 	GstElement *appsrc_to_free = hub->appsrc;
 	hub->appsrc = NULL;
+	GstElement *appsink_to_free = hub->appsink;
+	hub->appsink = NULL;
 	GstElement *tee_to_free = hub->tee;
 	hub->tee = NULL;
 	GstClock *clock_to_free = hub->clock;
 	hub->clock = NULL;
 	g_mutex_unlock(&hub->branch_mutex);
+	if (appsink_to_free) {
+		gst_app_sink_set_callbacks(GST_APP_SINK(appsink_to_free), &(GstAppSinkCallbacks){0}, NULL, NULL);
+		gst_object_unref(appsink_to_free);
+	}
 
 	if (pipe_to_free)
 	{
