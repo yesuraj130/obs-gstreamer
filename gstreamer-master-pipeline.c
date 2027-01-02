@@ -2560,7 +2560,7 @@ static bool create_audio_master_pipeline(gst_master_pipeline_t *hub, hub_track_t
 			"caps=\"audio/x-raw,format=F32LE,layout=interleaved,rate=%u,channels=%u\" ! "
 			"audioconvert ! audioresample ! "
 			"%s bitrate=128000 ! aacparse ! "
-			"audio/x-aac,stream-format=raw ! "
+			"audio/mpeg,mpegversion=4,stream-format=raw ! "
 			"appsink name=audio_appsink sync=false emit-signals=false leaky-type=downstream max-buffers=4",
 			sample_rate, channels, chosen_enc);
 	}

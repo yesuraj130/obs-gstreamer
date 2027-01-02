@@ -241,7 +241,7 @@ static const char *branch_audio_caps_str(hub_sub_audio_mode_t m)
 	if (m == HUB_SUB_AUDIO_OPUS)
 		return "audio/x-opus";
 	if (m == HUB_SUB_AUDIO_AAC)
-		return "audio/x-aac,stream-format=raw";
+		return "audio/mpeg,mpegversion=4,stream-format=raw";
 	return NULL;
 }
 
@@ -566,7 +566,7 @@ static bool branch_launch_push_pipeline(gst_hub_branch_t *b)
 		if (need_audio)
 			desc = g_strdup_printf(
 				"appsrc name=vsrc ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc,alignment=au ! mux. "
-				"appsrc name=asrc ! aacparse ! audio/x-aac,stream-format=raw ! mux. "
+				"appsrc name=asrc ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw ! mux. "
 				"flvmux name=mux streamable=true ! rtmpsink name=sink location=\"%s\" sync=false",
 				b->uri ? b->uri : "");
 		else
@@ -926,13 +926,22 @@ gst_hub_branch_t *gst_rtsp_branch_start_ex(gst_master_pipeline_t *pipeline,
 		vpay = rtsp_pipeline;
 	}
 	gchar *launch = NULL;
-	if (audio_mode == HUB_SUB_AUDIO_OPUS && gst_master_pipeline_element_available("rtpopuspay")) {
+	if (audio_mode == HUB_SUB_AUDIO_OPUS &&
+	    gst_master_pipeline_element_available("rtpopuspay") &&
+	    gst_master_pipeline_element_available("opusenc")) {
 		launch = g_strdup_printf(
 			"( appsrc name=rtsp_vsrc ! %s  appsrc name=rtsp_asrc ! rtpopuspay name=pay1 pt=97 )", vpay);
-	} else if (audio_mode == HUB_SUB_AUDIO_AAC && gst_master_pipeline_element_available("rtpmp4gpay")) {
+	} else if (audio_mode == HUB_SUB_AUDIO_AAC &&
+	           gst_master_pipeline_element_available("rtpmp4gpay") &&
+	           gst_master_pipeline_element_available("aacparse") &&
+	           gst_master_pipeline_select_aac_encoder() != NULL) {
 		launch = g_strdup_printf(
 			"( appsrc name=rtsp_vsrc ! %s  appsrc name=rtsp_asrc ! aacparse ! rtpmp4gpay name=pay1 pt=97 )", vpay);
 	} else {
+		if (audio_mode != HUB_SUB_AUDIO_NONE) {
+			blog(LOG_WARNING, "[obs-gstreamer-hub] RTSP branch '%s' requested audio mode %d, but required encoder/parser/payloader is unavailable; falling back to video-only",
+				b->name, (int)audio_mode);
+		}
 		b->audio_mode = HUB_SUB_AUDIO_NONE;
 		launch = g_strdup_printf("( appsrc name=rtsp_vsrc ! %s )", vpay);
 	}
